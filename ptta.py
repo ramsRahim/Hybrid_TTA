@@ -29,8 +29,8 @@ def testTimeAdaptation(cfg):
     tbar = tqdm(loader)
     for batch_id, data_package in enumerate(tbar):
         data, label, domain = data_package["image"], data_package['label'], data_package['domain']
-        if len(label) == 1:
-            continue  # ignore the final single point
+        if len(label) == 1 and cfg.TEST.BATCH_SIZE > 1:
+            continue  # ignore the final single point (breaks batch-statistic methods)
         data, label = data.cuda(), label.cuda()
         output = tta_model(data)
         predict = torch.argmax(output, dim=1)

@@ -101,20 +101,92 @@ _C.ADAPTER.RoTTA.LAMBDA_T = 1.0
 _C.ADAPTER.RoTTA.LAMBDA_U = 1.0
 
 
-# Hybrid RoTTA-CoTTA config
-_C.ADAPTER.HYBRID = CN()
-_C.ADAPTER.HYBRID.NU = 0.001  # EMA update rate
-_C.ADAPTER.HYBRID.ALPHA = 0.05  # Restoration probability
-_C.ADAPTER.HYBRID.MEMORY_SIZE_POSITIVE = 64  # Memory bank size for positive samples
-_C.ADAPTER.HYBRID.MEMORY_SIZE_NEGATIVE = 32  # Memory bank size for negative samples
-_C.ADAPTER.HYBRID.UPDATE_FREQUENCY = 64  # Update frequency
-_C.ADAPTER.HYBRID.LAMBDA_T = 1.0  # Time factor for memory
-_C.ADAPTER.HYBRID.LAMBDA_U = 1.0  # Uncertainty factor for memory
-_C.ADAPTER.HYBRID.ENTROPY_THRESHOLD = 0.6  # Threshold to trigger adaptation
-_C.ADAPTER.HYBRID.CONFIDENCE_THRESHOLD = 0.8  # Threshold for positive/negative classification
-_C.ADAPTER.HYBRID.LAMBDA_CE = 1.0  # Cross-entropy loss weight
-_C.ADAPTER.HYBRID.LAMBDA_CONT = 0.5  # Contrastive loss weight
-_C.ADAPTER.HYBRID.LAMBDA_ENT = 0.1  # Entropy minimization weight
+# ProtoNEO forward-only adapter (see ProtoNEO_Method.md)
+_C.ADAPTER.PROTONEO = CN()
+_C.ADAPTER.PROTONEO.MODE = "proto"  # proto = per-domain cache (default) | neo = single global
+_C.ADAPTER.PROTONEO.NUM_PROTOTYPES = 16  # K, bounded domain cache size
+_C.ADAPTER.PROTONEO.FEAT_MOMENTUM = 0.0004  # PER-SAMPLE feature-mean EMA (~0.05 at B=128)
+_C.ADAPTER.PROTONEO.KEY_MOMENTUM = 0.05  # eta_k, prototype key EMA (gated)
+_C.ADAPTER.PROTONEO.SMOOTH_RHO = 0.99  # per-sample rho; rho_eff = rho**batch_size
+_C.ADAPTER.PROTONEO.DEEP = True  # cache per-domain stats at every BatchNorm site
+_C.ADAPTER.PROTONEO.DEEP_PRIOR = 16384.0  # n0: slow warm-in -- early site statistics are
+#                                          unreliable, and applying them at full strength
+#                                          corrupts the fixed point (64.1 vs 61.5 on CIFAR-10)
+_C.ADAPTER.PROTONEO.DEEP_MAX_WEIGHT = 0.9  # cap on how far domain stats displace source stats
+_C.ADAPTER.PROTONEO.DEEP_MOMENTUM = 0.0002  # per-sample EMA rate. Swept 0..1.6e-3 x 4 CIFAR cells x 3 seeds:
+#                                        every cell has an INTERIOR optimum, but they sit 8x apart (CIFAR-10
+#                                        peaks at 1e-4, CIFAR-100 at 8e-4). 2e-4 is the best single value --
+#                                        mean loss 0.83, worst-case 1.04, vs 2.34/5.80 for a cumulative average.
+_C.ADAPTER.PROTONEO.AUTO_RATE = False  # derive DEEP_MOMENTUM from the stream instead of fixing it.
+#                                        The rate optimum tracks the TASK (identical across architectures
+#                                        within a dataset, 32x apart across datasets), and the task's class
+#                                        inventory is observable label-free as the perplexity of the
+#                                        cumulative predicted-class marginal -- so eta need not be tuned.
+_C.ADAPTER.PROTONEO.RATE_BASE = 0.00005  # eta at C=10 classes (CIFAR-10 optimum)
+_C.ADAPTER.PROTONEO.RATE_EXP = 1.5       # eta = RATE_BASE * (C/10)**RATE_EXP; C=100 -> 1.6e-3
+_C.ADAPTER.PROTONEO.RATE_MIN = 0.00002
+_C.ADAPTER.PROTONEO.RATE_MAX = 0.01
+_C.ADAPTER.PROTONEO.LN_MEAN_ONLY = False  # LayerNorm: skip the variance rescale
+_C.ADAPTER.PROTONEO.SITE_FILE = ""  # calibrated site selection (calibrate_sites.py); overrides VIT_BLOCKS / gates BN sites
+_C.ADAPTER.PROTONEO.SPAWN_INHERIT = 0.0  # 0 = a new domain starts from the SOURCE model (original
+#                                          behaviour); >0 warm-starts it from the stream-wide running
+#                                          estimate, inheriting that share of its sample count. Single-pass
+#                                          streams pay a cold start on every one of 15 domains and never
+#                                          warm up, which is why we trail on std but lead on rec4x5.
+_C.ADAPTER.PROTONEO.SITE_FAMILY = "all"  # which probe family's site set to use from SITE_FILE:
+#                                          pixel (noise/blur-like shifts) | style (posterize/sketch-like) | all.
+#                                          They disagree on ViT -- corruption needs early+mid blocks, rendition
+#                                          only late ones -- so the family must match the shift being faced.
+_C.ADAPTER.PROTONEO.VIT_BLOCKS = [8, 9, 10, 11]  # late-block cache sites (oracle: early blocks harmful)
+_C.ADAPTER.PROTONEO.VIT_VARIANT = "pos"  # pos (per-position mean) | raw (per-channel)
+_C.ADAPTER.PROTONEO.VIT_REF_DEGRADE = 0  # match reference preprocessing (64 for upsampled benchmarks)
+_C.ADAPTER.PROTONEO.DEEP_MIN_BATCH = 1  # deep correction is batch-size invariant, so always on
+_C.ADAPTER.PROTONEO.DEEP_BATCH_PRIOR = 0.0  # deprecated; per-sample EMA rates made this unnecessary
+_C.ADAPTER.PROTONEO.ROUTE = "l2"  # l2 | maha (per-domain diagonal covariance)
+_C.ADAPTER.PROTONEO.KEY_VAR_PRIOR = 32.0  # shrink prototype covariance toward the unit prior
+_C.ADAPTER.PROTONEO.TAU_MAHA = 3.0  # spawn threshold for maha routing (E[d]=1 in-domain)
+_C.ADAPTER.PROTONEO.LAME_KNN = 0  # >0 composes within-batch label propagation on top
+_C.ADAPTER.PROTONEO.SIGNATURE = "wavelet"  # wavelet | chanstat (channel mean/var descriptor)
+_C.ADAPTER.PROTONEO.SIG_MOMENTUM = 0.05  # signature standardization stats EMA
+_C.ADAPTER.PROTONEO.TAU_MODE = "fixed"  # fixed: use TAU_NEW | auto: calibrate label-free from the
+#                                          stream (median + TAU_K x MAD of the first TAU_WARM
+#                                          query-to-nearest-key distances; no spawning meanwhile)
+_C.ADAPTER.PROTONEO.TAU_K = 4.0
+_C.ADAPTER.PROTONEO.TAU_WARM = 100
+_C.ADAPTER.PROTONEO.TAU_NEW = 1.0  # spawn threshold (per-dim RMS z-score)
+_C.ADAPTER.PROTONEO.WARMUP_SAMPLES = 256  # N_warm before correction is applied
+_C.ADAPTER.PROTONEO.COUNT_PRIOR = 128  # n_0 in the prototype/global blend weight
+_C.ADAPTER.PROTONEO.CONF_MARGIN = 0.0  # optional margin gate on estimation (0 = ungated)
+_C.ADAPTER.PROTONEO.SHRINK_PRIOR = -1.0  # <0: frequency mean (default, label-free). >=0: enable class
+#                                          balancing with prior u0 (0 = pure balanced); worth it only at large NUM_CLASS
+_C.ADAPTER.PROTONEO.FUSION_TEMP = 0.1  # T in the entropy-comparison lambda
+_C.ADAPTER.PROTONEO.LAMBDA_MIN = 0.1  # floor on the raw-prediction weight
+_C.ADAPTER.PROTONEO.LAMBDA_MAX = 0.9  # ceiling on the raw-prediction weight
+_C.ADAPTER.PROTONEO.LAMBDA_FIXED = 0.0  # raw weight; 1.0 = source, -1 = entropy rule (ablation)
+_C.ADAPTER.PROTONEO.GAMMA = 0.0  # cached class-prior fusion, ablation only
+_C.ADAPTER.PROTONEO.NEG_CACHE_SIZE = 32  # negative signature ring buffer
+_C.ADAPTER.PROTONEO.NEG_MARGIN = 0.3  # marginal-entropy DROP that stores a negative
+_C.ADAPTER.PROTONEO.TAU_NEG = 0.5  # distance under which a negative disables adaptation
+_C.ADAPTER.PROTONEO.RELIABILITY_MOMENTUM = 0.1  # r_j EMA
+_C.ADAPTER.PROTONEO.MARGINAL_RHO = 0.99  # per-sample EMA of the marginal prediction (rho**B)
+_C.ADAPTER.PROTONEO.RECENCY_HALFLIFE = 500.0  # eviction recency decay (steps)
+
+
+# Forward-only baselines
+_C.ADAPTER.T3A = CN()
+_C.ADAPTER.T3A.FILTER_K = 20  # M lowest-entropy supports per class
+_C.ADAPTER.LAME = CN()
+_C.ADAPTER.LAME.KNN = 5  # kNN affinity size
+_C.ADAPTER.LAME.MAX_ITERS = 100  # fixed-point iterations
+_C.ADAPTER.TENT = CN()
+_C.ADAPTER.TENT.STEPS = 1
+_C.ADAPTER.DUA = CN()
+_C.ADAPTER.DUA.RHO0 = 0.1     # initial momentum (official)
+_C.ADAPTER.DUA.OMEGA = 0.94   # per-step decay (official)
+_C.ADAPTER.DUA.RHO_MIN = 0.005
+
+_C.ADAPTER.BNADAPT = CN()
+_C.ADAPTER.BNADAPT.PRIOR = 16.0  # source-sample-equivalent weight N (0 = batch stats only)
 
 
 # --------------------------------- Default config -------------------------- #

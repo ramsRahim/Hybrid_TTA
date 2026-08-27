@@ -1,0 +1,16 @@
+TEST:
+  BATCH_SIZE: 128
+
+OPTIM:
+  METHOD: Adam
+  STEPS: 1
+
+INPUT:
+  SIZE: (32, 32)
+
+ADAPTER:
+  NAME: t3a
+
+LOADER:
+  SAMPLER:
+    TYPE: "temporal"

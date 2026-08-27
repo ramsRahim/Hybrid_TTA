@@ -1,0 +1,10 @@
+MODEL:
+  ARCH: Standard
+TTA_DATA_DIR: /home/rahim/exp/Hybrid_TTA/datasets
+SRC_DATA_DIR: /home/rahim/exp/Data
+CKPT_DIR: ./ckpt
+CORRUPTION:
+  DATASET: cifar10c
+  NUM_CLASS: 10
+  SEVERITY: [5]
+  TYPE: [gaussian_noise, fog, motion_blur, contrast, gaussian_noise, fog, motion_blur, contrast, gaussian_noise, fog, motion_blur, contrast, gaussian_noise, fog, motion_blur, contrast, gaussian_noise, fog, motion_blur, contrast]

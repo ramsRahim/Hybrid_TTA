@@ -1,25 +1,25 @@
 from .base_adapter import BaseAdapter
 from .rotta import RoTTA
-from .hybrid_adapter import HybridRoTTACoTTA
-from .adpter import HybridSimple
-from .hybrid_step2 import HybridStep2
-from .hybrid_step3 import HybridStep3
-from .hybrid_step3Enhanced import HybridStep3Enhanced
+from .protoneo import ProtoNEO
+from .forward_baselines import T3A, LAME, BNAdapt, DUA
+from .tent import Tent
 # -*- coding: utf-8 -*-
 
 def build_adapter(cfg) -> type(BaseAdapter):
     if cfg.ADAPTER.NAME == "rotta":
         return RoTTA
-    elif cfg.ADAPTER.NAME == "hybrid":
-        return HybridRoTTACoTTA
-    elif cfg.ADAPTER.NAME == "hybrid_simple":
-        return HybridSimple
-    elif cfg.ADAPTER.NAME == "hybrid_step2":
-        return HybridStep2
-    elif cfg.ADAPTER.NAME == "hybrid_step3":
-        return HybridStep3
-    elif cfg.ADAPTER.NAME == "hybrid_step3Enhanced":
-        return HybridStep3Enhanced
+    elif cfg.ADAPTER.NAME == "protoneo":
+        return ProtoNEO
+    elif cfg.ADAPTER.NAME == "t3a":
+        return T3A
+    elif cfg.ADAPTER.NAME == "lame":
+        return LAME
+    elif cfg.ADAPTER.NAME == "bnadapt":
+        return BNAdapt
+    elif cfg.ADAPTER.NAME == "tent":
+        return Tent
+    elif cfg.ADAPTER.NAME == "dua":
+        return DUA
     else:
         raise NotImplementedError("Implement your own adapter")
 

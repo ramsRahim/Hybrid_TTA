@@ -1,0 +1,13 @@
+diff --git a/src/data/cifar_c.py b/src/data/cifar_c.py
+index 4b49777..a08792c 100644
+--- a/src/data/cifar_c.py
++++ b/src/data/cifar_c.py
+@@ -24,7 +24,7 @@ class CorruptionCIFAR(TTADatasetBase):
+                 self.domain_id_to_name[d_id] = d_name
+                 x, y = self.load_image(cfg.CORRUPTION.NUM_EX,
+                                        severity,
+-                                       cfg.DATA_DIR,
++                                       cfg.TTA_DATA_DIR,
+                                        False,
+                                        [corruption])
+                 for i in range(len(y)):

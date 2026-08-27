@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+output/
+ckpt
+datasets
+datasets_full
+nohup.out
+*.bak*
+ProtoNEO_TTA_Draft.pdf

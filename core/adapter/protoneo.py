@@ -1,0 +1,968 @@
+"""ProtoNEO-TTA: cache-conditioned latent re-centering, fully forward-only.
+
+No backprop, no optimizer, no BN statistic updates: the source model stays
+frozen in eval mode. The adaptation is a latent mean-shift correction
+h_hat = h - delta on the penultimate features, which for the (frozen) linear
+classifier reduces to a logit-bias correction:
+
+    logits_neo = logits_raw - W @ delta
+
+Modes (cfg.ADAPTER.PROTONEO.MODE) form the ablation ladder of
+ProtoNEO_Method.md section 7:
+  "neo"          - one global frequency-weighted EMA feature mean
+  "neo_balanced" - one global class-balanced mean (label-shift robust)
+  "proto"        - prototype-conditioned means retrieved by wavelet signature
+"""
+
+import math
+import os
+from collections import deque
+
+import torch
+import torch.nn as nn
+
+from .base_adapter import BaseAdapter
+
+
+class _Prototype:
+    """One cached domain: wavelet key + class-balanced feature statistics."""
+
+    def __init__(self, key, num_class, feat_dim, device, step, key_var=None):
+        self.key = key.clone()                                   # raw signature space
+        # Diagonal signature covariance: routing by normalized squared
+        # Mahalanobis distance is dimension- and benchmark-free, where an
+        # L2 threshold has to be recalibrated per dataset.
+        self.key_var = torch.ones_like(key) if key_var is None else key_var.clone()
+        self.key_n = 0
+        # Per-normalization-site running statistics (deep cache), filled
+        # lazily on the first forward that routes here.
+        self.deep_mu = None    # E[x] per site
+        self.deep_sq = None    # E[x^2] per site
+        self.deep_n = 0
+        self.class_mean = torch.zeros(num_class, feat_dim, device=device)
+        self.class_count = torch.zeros(num_class, device=device)
+        self.update_count = torch.zeros(num_class, device=device)
+        self.hist = torch.zeros(num_class, device=device)        # EMA label histogram
+        self.mu_freq = None                # frequency-weighted mean (shrink target)
+        self.freq_updates = 0
+        self.reliability = 0.5
+        self.n_effective = 0.0
+        self.last_used = step
+
+
+class _ProtoMemView:
+    """Lets the runners' `tta_model.mem.get_occupancy()` display the cache size."""
+
+    def __init__(self, adapter):
+        self._adapter = adapter
+
+    def get_occupancy(self):
+        return len(self._adapter.prototypes)
+
+
+class ProtoNEO(BaseAdapter):
+    def __init__(self, cfg, model, optimizer):
+        super().__init__(cfg, model, optimizer)
+        pcfg = cfg.ADAPTER.PROTONEO
+
+        self.mode = pcfg.MODE
+        assert self.mode in ("neo", "neo_balanced", "proto"), self.mode
+        self.num_class = cfg.CORRUPTION.NUM_CLASS
+        assert self.num_class > 0, "CORRUPTION.NUM_CLASS must be set by the dataset yaml"
+
+        self.max_prototypes = pcfg.NUM_PROTOTYPES
+        self.feat_momentum = pcfg.FEAT_MOMENTUM
+        self.key_momentum = pcfg.KEY_MOMENTUM
+        self.smooth_rho = pcfg.SMOOTH_RHO
+        self.sig_momentum = pcfg.SIG_MOMENTUM
+        self.tau_new = pcfg.TAU_NEW
+        self.warmup_samples = pcfg.WARMUP_SAMPLES
+        self.count_prior = pcfg.COUNT_PRIOR
+        self.conf_margin = pcfg.CONF_MARGIN
+        self.shrink_prior = pcfg.SHRINK_PRIOR
+        self.fusion_temp = pcfg.FUSION_TEMP
+        self.lambda_min = pcfg.LAMBDA_MIN
+        self.lambda_max = pcfg.LAMBDA_MAX
+        self.lambda_fixed = pcfg.LAMBDA_FIXED
+        self.gamma = pcfg.GAMMA
+        self.neg_margin = pcfg.NEG_MARGIN
+        self.tau_neg = pcfg.TAU_NEG
+        self.rel_momentum = pcfg.RELIABILITY_MOMENTUM
+        self.marginal_rho = pcfg.MARGINAL_RHO
+        self.signature = pcfg.SIGNATURE
+        self.lame_knn = pcfg.LAME_KNN
+        self.deep = pcfg.DEEP
+        self.deep_prior = pcfg.DEEP_PRIOR
+        self.deep_max_weight = pcfg.DEEP_MAX_WEIGHT
+        self.deep_momentum = pcfg.DEEP_MOMENTUM
+        self.auto_rate = pcfg.AUTO_RATE
+        self.rate_base = pcfg.RATE_BASE
+        self.rate_exp = pcfg.RATE_EXP
+        self.rate_min = pcfg.RATE_MIN
+        self.rate_max = pcfg.RATE_MAX
+        self._cls_marg = None    # CUMULATIVE predicted-class marginal over the whole
+        self._cls_n = 0          # stream -- the short EMA above tracks the local
+        #                          Dirichlet blob, not the task's class inventory
+        self._rate_log = (0, 0.0, 0.0)
+        self.deep_batch_prior = pcfg.DEEP_BATCH_PRIOR
+        self.deep_min_batch = pcfg.DEEP_MIN_BATCH
+        self.vit_blocks = pcfg.VIT_BLOCKS
+        self._vit_mode = False
+        self._vit_ref = None
+        self.ln_mean_only = pcfg.LN_MEAN_ONLY
+        self.site_file = pcfg.SITE_FILE
+        self.site_family = pcfg.SITE_FAMILY
+        self.spawn_inherit = pcfg.SPAWN_INHERIT
+        self.tau_mode = pcfg.TAU_MODE
+        self.tau_k = pcfg.TAU_K
+        self.tau_warm = pcfg.TAU_WARM
+        self._tau_obs = []
+        self._tau_auto = None
+        self._global_mu = None   # stream-wide site moments (warm-start prior)
+        self._global_sq = None
+        self._global_n = 0
+        self._site_selected = None
+        if self.site_file:
+            blob = torch.load(self.site_file, map_location="cpu")
+            fam = pcfg.SITE_FAMILY
+            by_fam = blob.get("selected_by_family") or {}
+            if fam != "all" and fam in by_fam:
+                self._site_selected = set(by_fam[fam])
+            else:
+                self._site_selected = set(blob["selected"])
+        self.vit_blocks = list(pcfg.VIT_BLOCKS)
+        self.vit_variant = pcfg.VIT_VARIANT
+        self.vit_ref_degrade = pcfg.VIT_REF_DEGRADE
+        self._deep_batch_trust = 1.0
+        self.route = pcfg.ROUTE
+        assert self.route in ("l2", "maha"), self.route
+        self.tau_maha = pcfg.TAU_MAHA
+        self.key_var_prior = pcfg.KEY_VAR_PRIOR
+        self.recency_halflife = pcfg.RECENCY_HALFLIFE
+
+        # Penultimate features are captured from the input of the last linear
+        # layer, so the correction needs no assumptions about the backbone
+        # beyond "linear classifier head" (WRN: .fc, ResNeXt: .classifier).
+        self.classifier_layer = None
+        for _, module in self.model.named_modules():
+            if isinstance(module, nn.Linear):
+                self.classifier_layer = module
+        assert self.classifier_layer is not None, "no linear classifier head found"
+        self._holder = {}
+
+        def _hook(_module, inputs, _output):
+            self._holder["feat"] = inputs[0].detach()
+
+        self.classifier_layer.register_forward_hook(_hook)
+
+        # Lazily initialized on the first batch (feature dim depends on arch).
+        self.feat_dim = None
+        self.global_class_mean = None      # [C, D]
+        self.global_class_count = None     # [C]
+        self.global_update_count = None    # [C]
+        self.mu_neo = None                 # [D], ungated frequency-weighted mean
+        self.sig_m = None                  # [S], EMA of signatures
+        self.sig_m2 = None                 # [S], EMA of squared signatures
+        self.sig_smooth = None             # [S], smoothed retrieval query
+        self.pbar_raw = None               # [C], running marginal prediction
+        self.pbar_neo = None               # [C], running marginal after correction
+
+        self.prototypes = []
+        self._deep_sites = []
+        self._deep_active = None
+        self._deep_record = None
+        self._ln_mode = False
+        self._ln_global_mu = None      # stream-wide reference, LayerNorm path
+        self._ln_global_sq = None
+        self._ln_global_n = 0
+        self._ln_src = None
+        self._vit_mode = False
+        self._vit_ref = None
+        self._global_proto = None
+        if self.deep:
+            if self._install_deep_sites() == 0:
+                raise NotImplementedError(
+                    "DEEP found no BatchNorm or LayerNorm sites to cache")
+        self.neg_cache = deque(maxlen=pcfg.NEG_CACHE_SIZE)
+        self.total_seen = 0
+        self.gated_seen = 0
+        self.step = 0
+        self.spawn_count = 0
+        self.mem = _ProtoMemView(self)
+
+    def configure_model(self, model: nn.Module):
+        # Fully forward-only: freeze everything (BaseAdapter then sets
+        # self.optimizer = None) and keep source BN statistics.
+        model.requires_grad_(False)
+        model.eval()
+        return model
+
+    # ------------------------------------------------------------------ #
+    # deep cache: per-domain statistics at every normalization site       #
+    # ------------------------------------------------------------------ #
+
+    def _install_deep_sites(self):
+        """Patch each BatchNorm to normalize with cached domain statistics.
+
+        The correction generalizes the last-layer mean shift to every depth:
+        a site normalizes with a blend of the frozen source statistics and
+        the active prototype's running statistics for that site. A cold
+        prototype has blend weight 0 and is exactly the source model.
+
+        Statistics are recorded under the corrections applied upstream. That
+        is deliberate -- it makes the pass a fixed-point step toward "every
+        site sees inputs distributed as the source model expects", which is
+        the same self-consistency batch-statistic adaptation relies on.
+        """
+        self._deep_sites = []
+        for mod_name, module in self.model.named_modules():
+            if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d)):
+                if self._site_selected is not None and mod_name not in self._site_selected:
+                    continue
+                idx = len(self._deep_sites)
+                module.register_buffer("src_mean", module.running_mean.clone())
+                module.register_buffer("src_var", module.running_var.clone())
+                module.forward = self._deep_forward(module, idx)
+                self._deep_sites.append(module.num_features)
+        if self._deep_sites:
+            self.logger.info(
+                f"[ProtoNEO] deep cache over {len(self._deep_sites)} BatchNorm sites "
+                f"({sum(self._deep_sites)} channels total)")
+            return len(self._deep_sites)
+        if self.vit_blocks and hasattr(self.model, "blocks"):
+            return self._install_vit_block_sites()
+        return self._install_deep_ln_sites()
+
+    def _load_ln_source_stats(self):
+        """Source statistics at LN sites, if a calibration file exists.
+
+        BatchNorm ships these in its buffers; LayerNorm ships none, so they
+        come from one offline pass over unlabeled clean images
+        (`calibrate_ln_stats.py`). Without them the correction has to aim at
+        the stream's own global distribution -- an average over corrupted
+        domains rather than anything the network expects -- which measurably
+        hurts (30.74 vs 32.24 on Tiny-ImageNet-C).
+        """
+        path = os.path.join(self.cfg.CKPT_DIR, "ln_stats",
+                            f"{self.cfg.MODEL.ARCH}.pt")
+        if not os.path.isfile(path):
+            self.logger.info(
+                f"[ProtoNEO] no LN source stats at {path}; falling back to the "
+                "stream-global reference (see calibrate_ln_stats.py)")
+            return None
+        blob = torch.load(path, map_location="cuda")
+        self.logger.info(
+            f"[ProtoNEO] LN source stats from {blob['n_images']} clean images")
+        return ([m.cuda() for m in blob["mu"]], [q.cuda() for q in blob["sq"]])
+
+    def _install_vit_block_sites(self):
+        """Late-block positional cache for ViT-family backbones.
+
+        The oracle layer sweep found: (1) correctable signal lives at the
+        residual stream of the LAST few blocks, (2) correcting early blocks
+        is actively harmful, (3) per-position means beat per-channel means,
+        and every image updates every position, so positional statistics are
+        not sample-starved online. The correction maps the cached domain
+        statistic onto a clean reference calibrated once from unlabeled
+        images (calibrate_vit_blocks.py).
+        """
+        tag = f"_deg{self.vit_ref_degrade}" if self.vit_ref_degrade else ""
+        path = os.path.join(self.cfg.CKPT_DIR, "ln_stats",
+                            f"{self.cfg.MODEL.ARCH}_blocks{tag}.pt")
+        if not os.path.isfile(path):
+            raise FileNotFoundError(
+                f"ViT block cache needs clean reference stats at {path}; "
+                "run calibrate_vit_blocks.py")
+        blob = torch.load(path, map_location="cuda")
+        key = "pos" if self.vit_variant == "pos" else "raw"
+        blocks = list(self.model.blocks)
+        vit_blocks = list(self.vit_blocks)
+        if self._site_selected is not None:
+            vit_blocks = sorted(int(n.replace("block", "")) for n in self._site_selected
+                                if n.startswith("block"))
+            self.logger.info(f"[ProtoNEO] site file overrides VIT_BLOCKS -> {vit_blocks}")
+        self.vit_blocks = vit_blocks
+        self._vit_ref = []
+        self._deep_sites = []
+        self._vit_mode = True
+        for site_i, block_i in enumerate(self.vit_blocks):
+            self._vit_ref.append(blob[key][block_i].cuda())
+            blocks[block_i].register_forward_hook(self._vit_block_hook(site_i))
+            self._deep_sites.append(int(self._vit_ref[-1].numel()))
+        self.logger.info(
+            f"[ProtoNEO] ViT block cache: blocks {list(self.vit_blocks)}, "
+            f"variant={self.vit_variant}, reference from {blob['n_images']} "
+            f"clean images{tag}")
+        return len(self._deep_sites)
+
+    def _vit_block_hook(self, idx):
+        def hook(_module, _inputs, out):
+            if self.vit_variant == "pos":
+                stat = out.mean(dim=0)                      # (N, C)
+            else:
+                stat = out.mean(dim=(0, 1))                 # (C,)
+            if self._deep_record is not None:
+                self._deep_record[idx] = (stat.detach(), torch.zeros(1, device=out.device))
+            proto = self._deep_active
+            if proto is None or proto.deep_mu is None:
+                return out
+            a = min(self.deep_max_weight,
+                    proto.deep_n / (proto.deep_n + self.deep_prior))
+            delta = proto.deep_mu[idx] - self._vit_ref[idx]
+            if self.vit_variant == "pos":
+                delta = delta[:out.shape[1]]
+            return out - a * delta
+        return hook
+
+    def _install_deep_ln_sites(self):
+        """Deep cache for LayerNorm backbones (ViT, ConvNeXt, Swin).
+
+        These carry no source running statistics, so there is nothing to
+        blend toward. Instead we map the current domain's activation
+        distribution onto the stream's own global distribution: the global
+        running estimate plays the role the frozen source statistics play on
+        a BatchNorm network. LayerNorm normalizes per token across channels,
+        so a per-channel domain offset survives it untouched and is exactly
+        what this removes.
+
+        This matters because the whole BatchNorm-adaptation family --
+        BN-adapt, Tent, CoTTA, RoTTA -- cannot run on these backbones at all.
+        """
+        self._deep_sites = []
+        self._ln_mode = True
+        self._ln_src = self._load_ln_source_stats()
+        for module in self.model.modules():
+            if isinstance(module, nn.LayerNorm) and len(module.normalized_shape) == 1:
+                idx = len(self._deep_sites)
+                module.register_forward_hook(self._deep_ln_hook(idx))
+                self._deep_sites.append(module.normalized_shape[0])
+        if self._deep_sites:
+            self.logger.info(
+                f"[ProtoNEO] deep cache over {len(self._deep_sites)} LayerNorm sites "
+                f"({sum(self._deep_sites)} channels total)")
+        return len(self._deep_sites)
+
+    @staticmethod
+    def _channel_dims(x, channels):
+        """Reduction dims and broadcast shape for the channel axis."""
+        if x.shape[-1] == channels:          # (B, N, C) -- ViT / Swin tokens
+            return list(range(x.dim() - 1)), [1] * (x.dim() - 1) + [-1]
+        if x.dim() > 1 and x.shape[1] == channels:   # (B, C, H, W) -- ConvNeXt
+            return [0] + list(range(2, x.dim())), [1, -1] + [1] * (x.dim() - 2)
+        return None, None
+
+    def _deep_ln_hook(self, idx):
+        def hook(_module, _inputs, out):
+            dims, shape = self._channel_dims(out, self._deep_sites[idx])
+            if dims is None:
+                return out
+            if self._deep_record is not None:
+                self._deep_record[idx] = (out.mean(dim=dims), out.pow(2).mean(dim=dims))
+            proto = self._deep_active
+            if proto is None or proto.deep_mu is None:
+                return out
+            if self._ln_src is not None:
+                ref_mu, ref_sq = self._ln_src[0][idx], self._ln_src[1][idx]
+            elif self._ln_global_mu is not None:
+                ref_mu, ref_sq = self._ln_global_mu[idx], self._ln_global_sq[idx]
+            else:
+                return out
+            a = min(self.deep_max_weight,
+                    proto.deep_n / (proto.deep_n + self.deep_prior))
+            mu_j = proto.deep_mu[idx]
+            ref_var = torch.clamp(ref_sq - ref_mu.pow(2), min=1e-5)
+            # Map domain j onto the reference, then lerp so a cold cache is
+            # the identity. LN_MEAN_ONLY skips the variance rescale, which is
+            # the riskier half of the map at a site the network re-normalizes
+            # anyway.
+            if self.ln_mean_only:
+                mapped = out - mu_j.view(shape) + ref_mu.view(shape)
+            else:
+                var_j = torch.clamp(proto.deep_sq[idx] - mu_j.pow(2), min=1e-5)
+                mapped = (out - mu_j.view(shape)) * torch.sqrt(
+                    ref_var / var_j).view(shape) + ref_mu.view(shape)
+            return (1 - a) * out + a * mapped
+        return hook
+
+    def _deep_forward(self, bn, idx):
+        def forward(x):
+            dims = [0] + list(range(2, x.dim()))
+            shape = [1, -1] + [1] * (x.dim() - 2)
+            proto = self._deep_active
+            mean, var = bn.src_mean, bn.src_var
+            if proto is not None and proto.deep_mu is not None:
+                # Warm in by sample count, but cap how far the source
+                # statistics are ever displaced. The cap is what matters:
+                # without it the blend keeps drifting toward 1 as the stream
+                # lengthens, so the effective correction depends on stream
+                # length rather than on the domain.
+                a = min(self.deep_max_weight,
+                        proto.deep_n / (proto.deep_n + self.deep_prior))
+                d_mu = proto.deep_mu[idx]
+                d_var = torch.clamp(proto.deep_sq[idx] - d_mu.pow(2), min=1e-5)
+                mean = (1 - a) * bn.src_mean + a * d_mu
+                var = (1 - a) * bn.src_var + a * d_var
+            if self._deep_record is not None:
+                # First and second RAW moments. Averaging per-batch variances
+                # would converge to the mean WITHIN-batch spread, which at
+                # small batch is systematically below the population spread
+                # no matter how many batches are averaged; raw moments give
+                # var = E[x^2] - E[x]^2 correctly at any batch size.
+                self._deep_record[idx] = (x.mean(dim=dims),
+                                          x.pow(2).mean(dim=dims))
+            x = (x - mean.view(shape)) / torch.sqrt(var.view(shape) + bn.eps)
+            return x * bn.weight.view(shape) + bn.bias.view(shape)
+        return forward
+
+    def _update_ln_global(self, observed, batch):
+        """Stream-wide reference the LayerNorm correction maps onto."""
+        eta = 1.0 - (1.0 - self._current_rate()) ** batch
+        if self._ln_global_mu is None:
+            self._ln_global_mu = [m.clone() for m, _ in observed]
+            self._ln_global_sq = [q.clone() for _, q in observed]
+            self._ln_global_n = batch
+            return
+        self._ln_global_n += batch
+        eta = max(eta, batch / self._ln_global_n)
+        for i, (m, q) in enumerate(observed):
+            self._ln_global_mu[i] = (1 - eta) * self._ln_global_mu[i] + eta * m
+            self._ln_global_sq[i] = (1 - eta) * self._ln_global_sq[i] + eta * q
+
+    def _effective_classes(self):
+        """How many classes the stream actually exercises, estimated label-free.
+
+        The perplexity exp(H) of the cumulative predicted-class marginal. Over a
+        long stream the marginal approaches the task's class inventory, so this
+        recovers ~10 on CIFAR-10 and ~100 on CIFAR-100 without ever seeing a
+        label. It is deliberately cumulative: the short-window marginal used by
+        the harm detector reflects the local correlated blob instead.
+        """
+        if self._cls_marg is None or self._cls_n < 1:
+            return None
+        q = self._cls_marg / self._cls_marg.sum().clamp_min(1e-8)
+        h = float(-(q * torch.log(q + 1e-12)).sum())
+        return math.exp(h)
+
+    def _current_rate(self):
+        """Per-sample EMA rate, either fixed or DERIVED from the stream.
+
+        Sweeping eta over four cells x three seeds put every optimum in the
+        interior, and crossing dataset x architecture showed the optimum tracks
+        the TASK, not the backbone: identical across architectures within a
+        dataset, 32x apart across datasets (CIFAR-10 5e-5, CIFAR-100 1.6e-3).
+        Those land on eta = base * (C/10)^exp, and C is observable online -- so
+        the rate can be read off the stream rather than tuned against labels.
+        """
+        if not self.auto_rate:
+            return self.deep_momentum
+        c = self._effective_classes()
+        if c is None:
+            return self.rate_min
+        eta = self.rate_base * (max(c, 1.0) / 10.0) ** self.rate_exp
+        return float(min(max(eta, self.rate_min), self.rate_max))
+
+    def _deep_update(self, proto, observed, batch):
+        """Fold this batch's site statistics into the prototype.
+
+        Both the count and the EMA rate are in SAMPLES, not batches. With a
+        per-batch rate the averaging window would be 1/eta batches, i.e. 128x
+        fewer samples at B=1 than at B=128 -- which is what made the deep
+        cache collapse at batch size one: the site statistics were estimated
+        from ~20 images and the blend still trusted them.
+
+        A stream-wide running estimate is kept alongside the per-domain ones so
+        a newly spawned domain can start from "the average shift seen so far"
+        instead of from the source model. On a single pass over many distinct
+        domains every prototype is otherwise born cold and never warms up.
+        """
+        eta = 1.0 - (1.0 - self._current_rate()) ** batch
+        # stream-wide estimate, updated regardless of which domain is active
+        if self._global_mu is None:
+            self._global_mu = [m.clone() for m, _ in observed]
+            self._global_sq = [q.clone() for _, q in observed]
+            self._global_n = batch
+        else:
+            self._global_n += batch
+            g = max(eta, batch / self._global_n)
+            for i, (m, q) in enumerate(observed):
+                self._global_mu[i] = (1 - g) * self._global_mu[i] + g * m
+                self._global_sq[i] = (1 - g) * self._global_sq[i] + g * q
+        if proto.deep_mu is None:
+            w = self.spawn_inherit
+            if w > 0.0 and self._global_mu is not None:
+                # blend the batch's own statistics toward the stream-wide prior,
+                # and inherit a share of its count so the correction is live at once
+                proto.deep_mu = [(1 - w) * m + w * gm
+                                 for (m, _), gm in zip(observed, self._global_mu)]
+                proto.deep_sq = [(1 - w) * q + w * gq
+                                 for (_, q), gq in zip(observed, self._global_sq)]
+                proto.deep_n = batch + w * self._global_n
+            else:
+                proto.deep_mu = [m.clone() for m, _ in observed]
+                proto.deep_sq = [q.clone() for _, q in observed]
+                proto.deep_n = batch
+            return
+        proto.deep_n += batch
+        eta = max(eta, batch / proto.deep_n)
+        for i, (m, q) in enumerate(observed):
+            proto.deep_mu[i] = (1 - eta) * proto.deep_mu[i] + eta * m
+            proto.deep_sq[i] = (1 - eta) * proto.deep_sq[i] + eta * q
+
+    # ------------------------------------------------------------------ #
+    # wavelet signature                                                  #
+    # ------------------------------------------------------------------ #
+
+    def _signature(self, x):
+        if self.signature == "wavelet":
+            return self._wavelet_signature(x)
+        if self.signature == "chanstat":
+            # Channel-wise mean/variance descriptor, as used to cluster
+            # sample memories in prior PTTA work; included to isolate what
+            # the frequency-domain signature contributes to retrieval.
+            mu = x.mean(dim=[2, 3])
+            var = x.var(dim=[2, 3], unbiased=False)
+            return torch.cat([mu, torch.log(var + 1e-8)], dim=1)
+        raise ValueError(f"unknown SIGNATURE: {self.signature}")
+
+    @staticmethod
+    def _wavelet_signature(x, levels=3, eps=1e-8):
+        """3-level orthonormal Haar DWT stats of the grayscale image.
+
+        Returns [B, 3*levels + 3]: per-level LH/HL/HH log-energies, plus
+        final-LL mean (brightness), final-LL log-variance (coarse contrast)
+        and global pixel log-variance.
+        """
+        g = x.mean(dim=1, keepdim=True)
+        feats = []
+        cur = g
+        for _ in range(levels):
+            a = cur[..., 0::2, 0::2]
+            b = cur[..., 0::2, 1::2]
+            c = cur[..., 1::2, 0::2]
+            d = cur[..., 1::2, 1::2]
+            ll = (a + b + c + d) / 2
+            lh = (a - b + c - d) / 2
+            hl = (a + b - c - d) / 2
+            hh = (a - b - c + d) / 2
+            for band in (lh, hl, hh):
+                feats.append(torch.log(band.pow(2).mean(dim=[1, 2, 3]) + eps))
+            cur = ll
+        feats.append(cur.mean(dim=[1, 2, 3]))
+        feats.append(torch.log(cur.var(dim=[1, 2, 3], unbiased=False) + eps))
+        feats.append(torch.log(g.var(dim=[1, 2, 3], unbiased=False) + eps))
+        return torch.stack(feats, dim=1)
+
+    def _standardize(self, sig):
+        var = torch.clamp(self.sig_m2 - self.sig_m.pow(2), min=1e-6)
+        return (sig - self.sig_m) / torch.sqrt(var)
+
+    def _sig_distance(self, a_raw, b_raw):
+        d = self._standardize(a_raw) - self._standardize(b_raw)
+        return d.norm() / math.sqrt(d.numel())
+
+    # ------------------------------------------------------------------ #
+    # prototype memory                                                   #
+    # ------------------------------------------------------------------ #
+
+    def _spawn(self, query, dist=float("nan")):
+        if len(self.prototypes) >= self.max_prototypes:
+            scores = [
+                p.reliability * math.exp(-(self.step - p.last_used) / self.recency_halflife)
+                for p in self.prototypes
+            ]
+            evict = scores.index(min(scores))
+            self.logger.info(
+                f"[ProtoNEO] step {self.step}: evicting prototype {evict} "
+                f"(r={self.prototypes[evict].reliability:.2f})")
+            self.prototypes.pop(evict)
+        # A fresh prototype's covariance prior is unit: signatures are
+        # standardized, so unit variance IS the stream-wide spread, and its
+        # acceptance region is sane before it has estimated one of its own.
+        proto = _Prototype(query, self.num_class, self.feat_dim, query.device,
+                           self.step, key_var=torch.ones_like(query))
+        self.prototypes.append(proto)
+        self.spawn_count += 1
+        self.logger.info(
+            f"[ProtoNEO] step {self.step}: spawned prototype at dist {dist:.2f} "
+            f"({len(self.prototypes)}/{self.max_prototypes} in cache)")
+        return proto
+
+    def _route_distance(self, query, proto):
+        """Distance from a query signature to a prototype.
+
+        With ROUTE="maha" this is the mean per-dimension squared Mahalanobis
+        distance under the prototype's own diagonal covariance, whose
+        expectation is 1 for a batch genuinely from that domain -- so the
+        spawn threshold means the same thing on every benchmark. With
+        ROUTE="l2" it is the per-dimension RMS z-score used previously,
+        which has to be recalibrated per dataset.
+        """
+        if self.route == "l2":
+            return self._sig_distance(query, proto.key)
+        d = self._standardize(query) - self._standardize(proto.key)
+        return (d.pow(2) / self._key_var_eff(proto)).mean()
+
+    def _key_var_eff(self, proto):
+        """Prototype covariance shrunk toward the unit (global) prior.
+
+        Signatures are standardized, so the stream-wide variance is 1 by
+        construction and that is the right prior. Shrinkage is not optional:
+        the key chases its own queries, so a young prototype sees near-zero
+        deviations, its raw covariance collapses, and its acceptance region
+        closes to a point -- which makes every subsequent batch look
+        infinitely far away and spawns a new prototype every step. That
+        thrashing is exactly what starved the deep cache at batch size one.
+        """
+        w = proto.key_n / (proto.key_n + self.key_var_prior)
+        return w * proto.key_var + (1 - w) * torch.ones_like(proto.key_var) + 1e-6
+
+    def _route_threshold(self):
+        if self.tau_mode == "auto" and self._tau_auto is not None:
+            return self._tau_auto
+        return self.tau_maha if self.route == "maha" else self.tau_new
+
+    def _tau_calibrate(self, d):
+        """Label-free spawn-threshold calibration from the stream itself.
+
+        The right threshold sits between the within-domain spread of the
+        query-to-nearest-key distance and the between-domain jumps -- both
+        observable online. Collect the first TAU_WARM distances, take a
+        robust center and scale (median + k*MAD, immune to the few
+        domain-change outliers in the window), and freeze
+        tau = med + k*MAD. During calibration nothing spawns, so the
+        distances measure drift around a single reference. The same rule
+        yields ~1 on CIFAR corruption streams and ~0.3 on ImageNet-R,
+        tracking the benchmark-dependent scale that a fixed threshold
+        misses.
+        """
+        self._tau_obs.append(float(d))
+        if len(self._tau_obs) >= self.tau_warm:
+            t = torch.tensor(self._tau_obs)
+            med = t.median()
+            mad = (t - med).abs().median()
+            self._tau_auto = float(med + self.tau_k * mad)
+            self.logger.info(
+                f"[ProtoNEO] auto tau_new = {self._tau_auto:.3f} "
+                f"(median {float(med):.3f} + {self.tau_k} x MAD {float(mad):.3f}, "
+                f"{len(self._tau_obs)} batches)")
+
+    def _retrieve(self, query, z_batch):
+        if not self.prototypes:
+            return self._spawn(query)
+        dists = [self._route_distance(query, p) for p in self.prototypes]
+        jmin = int(torch.stack(dists).argmin())
+        if self.tau_mode == "auto" and self._tau_auto is None:
+            self._tau_calibrate(dists[jmin])
+            proto = self.prototypes[jmin]      # no spawning while calibrating
+            proto.last_used = self.step
+            return proto
+        if dists[jmin] > self._route_threshold():
+            return self._spawn(query, float(dists[jmin]))
+        proto = self.prototypes[jmin]
+        # Key updates are gated on the instantaneous batch signature: during a
+        # domain transition incoming batches sit far from the key, so the key
+        # stops chasing the drifting smoothed query and the distance can grow
+        # enough to spawn a new prototype instead of dragging the old one
+        # across domains.
+        if self._route_distance(z_batch, proto) <= self._route_threshold():
+            eta_k = max(self.key_momentum, 1.0 / (proto.key_n + 1))
+            delta = self._standardize(z_batch) - self._standardize(proto.key)
+            proto.key = (1 - eta_k) * proto.key + eta_k * z_batch
+            # Track the spread of signatures that route here, so the domain
+            # defines its own acceptance region.
+            proto.key_var = (1 - eta_k) * proto.key_var + eta_k * delta.pow(2)
+            proto.key_n += 1
+        proto.last_used = self.step
+        return proto
+
+    def _near_negative(self, query):
+        return any(self._sig_distance(query, neg) < self.tau_neg for neg in self.neg_cache)
+
+    # ------------------------------------------------------------------ #
+    # delta estimation                                                   #
+    # ------------------------------------------------------------------ #
+
+    def _sample_eta(self, batch, seen):
+        """EMA rate for a batch of `batch` samples, given `seen` so far.
+
+        FEAT_MOMENTUM is PER SAMPLE, so the averaging window is a fixed number
+        of samples at any batch size. With a per-batch rate the window would
+        shrink 128-fold at B=1, which made the global mean too noisy to
+        correct with -- the same failure the deep cache hit.
+        """
+        eta = 1.0 - (1.0 - self.feat_momentum) ** batch
+        return max(eta, batch / max(seen, batch))
+
+    def _shrunk_mean(self, class_mean, update_count, mu_freq):
+        """The scope's mean feature, interpolating balanced <-> frequency.
+
+        SHRINK_PRIOR < 0 (the default) uses the frequency-weighted mean
+        alone: it needs no pseudo-labels, and on class-balanced benchmarks
+        it is the better estimator by a wide margin -- with true labels the
+        balanced mean is the same vector, so estimating the labels can only
+        lose (see the decomposition in ProtoNEO_Method.md).
+
+        SHRINK_PRIOR >= 0 enables class balancing, which pays only when the
+        stream's label shift outweighs pseudo-label contamination (large C).
+        Each class then contributes alpha_c * m_c + (1 - alpha_c) * mu_freq
+        with alpha_c = u_c/(u_c+u0), so thin classes fall back to the
+        low-variance frequency mean; u0 = 0 is the pure balanced estimator.
+        """
+        if self.shrink_prior < 0:
+            return mu_freq
+        seen = update_count > 0
+        if not bool(seen.any()):
+            return mu_freq
+        if self.shrink_prior <= 0:
+            return class_mean[seen].mean(dim=0)
+        # Average over classes with evidence only. Normalizing by the head's
+        # class count instead would shrink the balanced term by the fraction
+        # of classes the stream happens to contain -- a no-op when every
+        # class appears (CIFAR), but a 5x under-correction on a 200-class
+        # stream through a 1000-way head.
+        alpha = (update_count[seen] / (update_count[seen] + self.shrink_prior)).unsqueeze(1)
+        return (alpha * class_mean[seen]).mean(dim=0) + (1 - alpha.mean()) * mu_freq
+
+    def _delta(self, proto):
+        """Blend of the prototype's shrunk balanced mean and the global one (§2)."""
+        if self.mode == "neo":
+            return self.mu_neo
+        mu_g = self._shrunk_mean(
+            self.global_class_mean, self.global_update_count, self.mu_neo)
+        if self.mode == "neo_balanced" or proto is None:
+            return mu_g
+        mu_freq_j = proto.mu_freq if proto.mu_freq is not None else self.mu_neo
+        mu_j = self._shrunk_mean(proto.class_mean, proto.update_count, mu_freq_j)
+        w = proto.reliability * proto.n_effective / (proto.n_effective + self.count_prior)
+        return w * mu_j + (1 - w) * mu_g
+
+    @staticmethod
+    def _update_class_means(mean, count, update_count, feats, labels, momentum):
+        # Count-adaptive momentum: behaves like a running average for the
+        # first ~1/momentum updates of a class, then like an EMA that can
+        # track drift. A fixed EMA would leave fresh means dominated by
+        # their first batch for a long time.
+        for c in labels.unique():
+            ci = int(c)
+            mask = labels == c
+            fc = feats[mask].mean(dim=0)
+            eta = max(momentum, 1.0 / (float(update_count[ci]) + 1.0))
+            mean[ci] = (1 - eta) * mean[ci] + eta * fc
+            count[ci] += int(mask.sum())
+            update_count[ci] += 1
+
+    # ------------------------------------------------------------------ #
+    # forward                                                            #
+    # ------------------------------------------------------------------ #
+
+    @torch.no_grad()
+    def forward_and_adapt(self, batch_data, model, optimizer):
+        model.eval()
+        self.step += 1
+        self.total_seen += batch_data.size(0)
+
+        # --- signature bookkeeping (always on, also during warmup) -------- #
+        # This happens BEFORE the forward pass: the signature depends only on
+        # the raw image, so the prototype is known in time for the deep cache
+        # to condition the forward pass itself, and one pass suffices.
+        # EMA statistics initialize from the first batch: starting from zeros
+        # would leave them badly biased for the first ~1/momentum batches.
+        sig = self._signature(batch_data)
+        z_batch = sig.mean(dim=0)
+        if self.sig_m is None:
+            self.sig_m = z_batch.clone()
+            self.sig_m2 = sig.pow(2).mean(dim=0) + 1e-4
+            self.sig_smooth = z_batch.clone()
+        else:
+            self.sig_m = (1 - self.sig_momentum) * self.sig_m + self.sig_momentum * z_batch
+            self.sig_m2 = (1 - self.sig_momentum) * self.sig_m2 + self.sig_momentum * sig.pow(2).mean(dim=0)
+            # SMOOTH_RHO is per-sample: a 128-sample batch mean is already a
+            # good domain estimate (rho_eff ~ 0.3), a single sample is not
+            # (rho_eff ~ 0.99), so the query granularity adapts to batch size.
+            rho_eff = self.smooth_rho ** batch_data.size(0)
+            self.sig_smooth = rho_eff * self.sig_smooth + (1 - rho_eff) * z_batch
+        query = self.sig_smooth
+
+        # --- route, then run the (conditioned) forward pass --------------- #
+        warm = self.total_seen >= self.warmup_samples
+        blocked = self._near_negative(query) if self.neg_cache else False
+        proto = None
+        if warm and not blocked and self.mode == "proto":
+            proto = self._retrieve(query, z_batch)
+
+        # Site statistics need enough samples per step to be estimable; below
+        # that the deep correction is skipped entirely and the method falls
+        # back to the last-layer correction, which is well behaved at B=1.
+        deep_ok = self.deep and batch_data.size(0) >= self.deep_min_batch
+        deep_scope = proto if deep_ok else None
+        if deep_ok and self.mode != "proto" and warm and not blocked:
+            if self._global_proto is None:
+                self._global_proto = _Prototype(
+                    query, self.num_class, self.feat_dim or 1, query.device, self.step)
+            deep_scope = self._global_proto
+        self._deep_active = deep_scope if deep_ok else None
+        self._deep_record = {} if (deep_ok and (deep_scope is not None
+                            or self._ln_mode or self._vit_mode)) else None
+        logits_raw = model(batch_data)
+        h = self._holder.pop("feat")
+        if self._deep_record:
+            observed = [self._deep_record[i] for i in range(len(self._deep_sites))
+                        if i in self._deep_record]
+            if len(observed) == len(self._deep_sites):
+                if self._ln_mode or (self._vit_mode and self._vit_ref is None):
+                    self._update_ln_global(observed, batch_data.size(0))
+                if deep_scope is not None:
+                    self._deep_update(deep_scope, observed, batch_data.size(0))
+        self._deep_active = self._deep_record = None
+
+        if self.feat_dim is None:
+            self._lazy_init(h)
+
+        p_raw = torch.softmax(logits_raw, dim=1)
+        entropy_raw = torch.sum(-p_raw * torch.log(p_raw + 1e-6), dim=1)
+        top2 = torch.topk(p_raw, k=2, dim=1).values
+        margin = top2[:, 0] - top2[:, 1]
+        label_raw = torch.argmax(p_raw, dim=1)
+
+        # NEO's ungated frequency-weighted mean (the mode-"neo" statistic),
+        # with count-adaptive momentum (running average early, EMA later).
+        if self.mu_neo is None:
+            self.mu_neo = h.mean(dim=0)
+        else:
+            eta = self._sample_eta(batch_data.size(0), self.total_seen)
+            self.mu_neo = (1 - eta) * self.mu_neo + eta * h.mean(dim=0)
+        # --- last-layer correction on top of the (possibly deep-corrected)
+        # features. With the deep cache on, most of the shift is already gone
+        # and this term shrinks toward zero on its own.
+        delta = None
+        if warm and not blocked:
+            if proto is not None:
+                # Per-prototype frequency mean (shrink target): ungated,
+                # label-free, count-adaptive like every other mean here.
+                proto.freq_updates += batch_data.size(0)
+                eta = self._sample_eta(batch_data.size(0), proto.freq_updates)
+                bm = h.mean(dim=0)
+                proto.mu_freq = bm if proto.mu_freq is None \
+                    else (1 - eta) * proto.mu_freq + eta * bm
+            delta = self._delta(proto)
+
+        # --- correct + fuse ----------------------------------------------- #
+        if delta is None:
+            p_neo = p_raw
+            fused = p_raw
+            corrected = False
+        else:
+            logit_shift = torch.mv(self.classifier_layer.weight, delta)
+            logits_neo = logits_raw - logit_shift.unsqueeze(0)
+            p_neo = torch.softmax(logits_neo, dim=1)
+            if self.lambda_fixed >= 0:
+                lam = torch.full_like(entropy_raw, self.lambda_fixed)
+            else:
+                # Ablation-only rule from draft v1. Empirically counter-
+                # productive: re-centering removes a confident logit bias, so
+                # good corrections RAISE per-sample entropy and this rule
+                # suppresses them exactly when they work.
+                entropy_neo = torch.sum(-p_neo * torch.log(p_neo + 1e-6), dim=1)
+                lam = torch.sigmoid((entropy_neo - entropy_raw) / self.fusion_temp)
+                lam = torch.clamp(lam, self.lambda_min, self.lambda_max)
+            fused = lam.unsqueeze(1) * p_raw + (1 - lam.unsqueeze(1)) * p_neo
+            corrected = True
+
+            # Label-free health signal for a bias-removal correction: the
+            # marginal prediction should get MORE uniform. A drop in marginal
+            # entropy means the correction is collapsing predictions toward a
+            # class — the actual harm mode.
+            #
+            # The marginal is tracked as a per-sample EMA rather than read off
+            # the current batch: at batch size 1 a batch marginal degenerates
+            # into a per-sample entropy, whose noise trips the harm detector
+            # and permanently disables adaptation through the negative cache.
+            # cumulative predicted-class marginal, for the derived rate
+            hard = torch.zeros_like(p_raw).scatter_(1, p_raw.argmax(1, keepdim=True), 1.0)
+            hb, nb = hard.sum(dim=0), hard.size(0)
+            if self._cls_marg is None:
+                self._cls_marg, self._cls_n = hb, nb
+            else:
+                self._cls_marg = self._cls_marg + hb
+                self._cls_n += nb
+            if self.auto_rate and self.step % 200 == 0:
+                c = self._effective_classes()
+                self.logger.info(f"[ProtoNEO] step {self.step}: C_eff={c:.1f} "
+                                 f"-> eta={self._current_rate():.2e}")
+            rho_m = self.marginal_rho ** batch_data.size(0)
+            if self.pbar_raw is None:
+                self.pbar_raw, self.pbar_neo = p_raw.mean(dim=0), p_neo.mean(dim=0)
+            else:
+                self.pbar_raw = rho_m * self.pbar_raw + (1 - rho_m) * p_raw.mean(dim=0)
+                self.pbar_neo = rho_m * self.pbar_neo + (1 - rho_m) * p_neo.mean(dim=0)
+            hm_raw = float(torch.sum(-self.pbar_raw * torch.log(self.pbar_raw + 1e-6)))
+            hm_neo = float(torch.sum(-self.pbar_neo * torch.log(self.pbar_neo + 1e-6)))
+            balance_gain = hm_neo - hm_raw
+            if proto is not None:
+                helped = torch.sigmoid(torch.tensor(balance_gain / 0.1)).item()
+                proto.reliability = (1 - self.rel_momentum) * proto.reliability \
+                    + self.rel_momentum * helped
+            if balance_gain < -self.neg_margin:
+                self.neg_cache.append(query.clone())
+
+        # --- statistics update (§5) ---------------------------------------- #
+        # Pseudo-labels come from the frozen raw path (argmax of p_raw), and
+        # means are computed over raw features, so the delta estimator is
+        # feedback-free by construction: no corrected quantity ever enters
+        # its own statistics. Label errors only blur the class BALANCE, so
+        # estimation is ungated by default (CONF_MARGIN 0); a margin gate
+        # remains available but biases delta toward easy samples.
+        gate = margin > self.conf_margin
+        n_gated = int(gate.sum())
+        if n_gated > 0:
+            hg, lg = h[gate], label_raw[gate]
+            self._update_class_means(
+                self.global_class_mean, self.global_class_count,
+                self.global_update_count, hg, lg, self.feat_momentum)
+            self.gated_seen += n_gated
+            if proto is not None:
+                self._update_class_means(
+                    proto.class_mean, proto.class_count,
+                    proto.update_count, hg, lg, self.feat_momentum)
+                proto.n_effective += n_gated
+                batch_hist = torch.bincount(lg, minlength=self.num_class).float()
+                proto.hist = 0.95 * proto.hist + 0.05 * batch_hist / batch_hist.sum()
+
+        # Optional cached-prior fusion — OFF by default, ablation only (§6).
+        if self.gamma > 0 and corrected and proto is not None and proto.hist.sum() > 0:
+            q = proto.hist / proto.hist.sum()
+            fused = (1 - self.gamma) * fused + self.gamma * q.unsqueeze(0)
+
+        # Optional composition with within-batch label propagation. The two
+        # corrections act in different spaces -- we move the feature, LAME
+        # reshapes the output distribution over a batch neighbourhood graph --
+        # so they can be stacked. Off by default (LAME_KNN = 0).
+        if self.lame_knn > 0 and batch_data.size(0) > self.lame_knn:
+            fused = self._lame_refine(fused, h)
+
+        return torch.log(fused + 1e-12)
+
+    def _lame_refine(self, probs, h):
+        """Laplacian-adjusted refinement of `probs` over a kNN graph on h."""
+        f = torch.nn.functional.normalize(h, dim=1)
+        sim = f @ f.t()
+        sim.fill_diagonal_(-1.0)
+        vals, idx = torch.topk(sim, k=self.lame_knn, dim=1)
+        W = torch.zeros_like(sim)
+        W.scatter_(1, idx, vals.clamp(min=0))
+        W = (W + W.t()) / 2
+        unary = torch.log(probs + 1e-12)
+        z = probs
+        for _ in range(20):
+            z_new = torch.softmax(unary + W @ z, dim=1)
+            if float((z_new - z).abs().max()) < 1e-6:
+                return z_new
+            z = z_new
+        return z
+
+    def _lazy_init(self, h):
+        self.feat_dim = h.size(1)
+        device = h.device
+        self.global_class_mean = torch.zeros(self.num_class, self.feat_dim, device=device)
+        self.global_class_count = torch.zeros(self.num_class, device=device)
+        self.global_update_count = torch.zeros(self.num_class, device=device)

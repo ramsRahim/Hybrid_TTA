@@ -7,3 +7,15 @@ datasets_full
 nohup.out
 *.bak*
 ProtoNEO_TTA_Draft.pdf
+paper/
+scripts/
+third_party_repro/
+REPRODUCE.md
+ProtoNEO_Method.md
+bench_cost.py
+collect_results.py
+aggregate_seeds.py
+make_figures.py
+diag_*.py
+calibrate_ln_stats.py
+generate_imagenet_c.py

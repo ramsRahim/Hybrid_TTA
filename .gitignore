@@ -19,3 +19,4 @@ make_figures.py
 diag_*.py
 calibrate_ln_stats.py
 generate_imagenet_c.py
+ptta_enhanced.py

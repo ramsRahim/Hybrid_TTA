@@ -163,8 +163,9 @@ class ProtoNEO(BaseAdapter):
 
         self.classifier_layer.register_forward_hook(_hook)
 
-        # Lazily initialized on the first batch (feature dim depends on arch).
-        self.feat_dim = None
+        # Feature dim from the head when it exposes one, so a prototype can be
+        # spawned before the first forward (warm-up 0); confirmed lazily.
+        self.feat_dim = getattr(self.classifier_layer, "in_features", None)
         self.global_class_mean = None      # [C, D]
         self.global_class_count = None     # [C]
         self.global_update_count = None    # [C]
@@ -836,7 +837,7 @@ class ProtoNEO(BaseAdapter):
                     self._deep_update(deep_scope, observed, batch_data.size(0))
         self._deep_active = self._deep_record = None
 
-        if self.feat_dim is None:
+        if self.global_class_mean is None:
             self._lazy_init(h)
 
         p_raw = torch.softmax(logits_raw, dim=1)

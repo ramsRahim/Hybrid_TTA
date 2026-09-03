@@ -46,6 +46,9 @@ _C.LOADER = CN()
 _C.LOADER.SAMPLER = CN()
 _C.LOADER.SAMPLER.TYPE = "sequence"
 _C.LOADER.SAMPLER.GAMMA = 0.1
+_C.LOADER.SAMPLER.SLOTS = 0  # 0 = legacy rule (num_class, capped at 100). Set explicitly on
+#                              large label spaces: the slot count, not gamma, is what fixes how
+#                              correlated the stream actually is (see ttasampler.py).
 
 _C.LOADER.NUM_WORKS = 2
 
@@ -133,6 +136,9 @@ _C.ADAPTER.PROTONEO.SPAWN_INHERIT = 0.0  # 0 = a new domain starts from the SOUR
 #                                          estimate, inheriting that share of its sample count. Single-pass
 #                                          streams pay a cold start on every one of 15 domains and never
 #                                          warm up, which is why we trail on std but lead on rec4x5.
+_C.ADAPTER.PROTONEO.SITE_RULE = "probe"  # "probe": the blob-control pooled-family probe file for this backbone
+#                                     (sites_<backbone>_blob.pt) -- the final method's rule; "last_third": the
+#                                     last third of candidate sites (BN sites on CNNs, blocks on ViT)
 _C.ADAPTER.PROTONEO.SITE_FAMILY = "all"  # which probe family's site set to use from SITE_FILE:
 #                                          pixel (noise/blur-like shifts) | style (posterize/sketch-like) | all.
 #                                          They disagree on ViT -- corruption needs early+mid blocks, rendition
@@ -162,7 +168,8 @@ _C.ADAPTER.PROTONEO.SHRINK_PRIOR = -1.0  # <0: frequency mean (default, label-fr
 _C.ADAPTER.PROTONEO.FUSION_TEMP = 0.1  # T in the entropy-comparison lambda
 _C.ADAPTER.PROTONEO.LAMBDA_MIN = 0.1  # floor on the raw-prediction weight
 _C.ADAPTER.PROTONEO.LAMBDA_MAX = 0.9  # ceiling on the raw-prediction weight
-_C.ADAPTER.PROTONEO.LAMBDA_FIXED = 0.0  # raw weight; 1.0 = source, -1 = entropy rule (ablation)
+_C.ADAPTER.PROTONEO.LAMBDA_FIXED = 1.0  # 1.0 = no last-layer re-centering term (final method; the deep
+#                                        cache alone). 0.0 re-enables the term (appendix ablation only)
 _C.ADAPTER.PROTONEO.GAMMA = 0.0  # cached class-prior fusion, ablation only
 _C.ADAPTER.PROTONEO.NEG_CACHE_SIZE = 32  # negative signature ring buffer
 _C.ADAPTER.PROTONEO.NEG_MARGIN = 0.3  # marginal-entropy DROP that stores a negative
@@ -184,6 +191,11 @@ _C.ADAPTER.DUA = CN()
 _C.ADAPTER.DUA.RHO0 = 0.1     # initial momentum (official)
 _C.ADAPTER.DUA.OMEGA = 0.94   # per-step decay (official)
 _C.ADAPTER.DUA.RHO_MIN = 0.005
+
+_C.ADAPTER.TTN = CN()
+_C.ADAPTER.TTN.SENS_FILE = ""   # per-layer shift-sensitivity scores (calibrate_sites.py --criterion shiftmag)
+_C.ADAPTER.TTN.SCALE = 1.0      # global scale on alpha, swept so TTN is judged at its own best
+_C.ADAPTER.TTN.A_MAX = 1.0
 
 _C.ADAPTER.BNADAPT = CN()
 _C.ADAPTER.BNADAPT.PRIOR = 16.0  # source-sample-equivalent weight N (0 = batch stats only)

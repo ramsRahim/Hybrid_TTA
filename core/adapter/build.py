@@ -1,7 +1,7 @@
 from .base_adapter import BaseAdapter
 from .rotta import RoTTA
 from .protoneo import ProtoNEO
-from .forward_baselines import T3A, LAME, BNAdapt, DUA
+from .forward_baselines import T3A, LAME, BNAdapt, DUA, TTNStyle
 from .tent import Tent
 # -*- coding: utf-8 -*-
 
@@ -20,6 +20,8 @@ def build_adapter(cfg) -> type(BaseAdapter):
         return Tent
     elif cfg.ADAPTER.NAME == "dua":
         return DUA
+    elif cfg.ADAPTER.NAME == "ttn":
+        return TTNStyle
     else:
         raise NotImplementedError("Implement your own adapter")
 

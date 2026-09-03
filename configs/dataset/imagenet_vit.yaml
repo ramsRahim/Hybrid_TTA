@@ -28,3 +28,6 @@ CORRUPTION:
     - pixelate
     - jpeg_compression
     - impulse_noise
+LOADER:
+  SAMPLER:
+    SLOTS: 10

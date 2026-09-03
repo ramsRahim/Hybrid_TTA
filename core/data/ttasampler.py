@@ -25,6 +25,17 @@ class LabelDirichletDomainSequence(Sampler):
         # sample whose label exceeds the number of distinct classes.
         self.class_list = sorted(self.classes)
         self.num_class = len(self.class_list)
+        # The slot count controls how strongly correlated the stream is, and
+        # tying it to the class count does NOT transfer across label-space
+        # sizes. With gamma=0.1 each class concentrates into a couple of slots
+        # regardless of how many exist, so raising the slot count thins each
+        # class WITHIN a slot until batches go i.i.d.: on 1000-class
+        # ImageNet-C with 50 images per class, 1000 slots yields ~60 distinct
+        # labels per 64-sample batch (i.e. no correlation at all), 100 yields
+        # ~19, and 10 yields ~4-6 -- the same regime CIFAR-10 sits in under
+        # the original protocol. We therefore set the slot count so that the
+        # CORRELATION is comparable across benchmarks rather than the slot
+        # count itself, and expose it explicitly.
         if slots is not None:
             self.num_slots = slots
         else:
@@ -91,6 +102,7 @@ def build_sampler(
         **kwargs
 ):
     if cfg.LOADER.SAMPLER.TYPE == "temporal":
+        kwargs.setdefault("slots", cfg.LOADER.SAMPLER.SLOTS or None)
         return LabelDirichletDomainSequence(data_source, cfg.LOADER.SAMPLER.GAMMA, cfg.TEST.BATCH_SIZE, **kwargs)
     elif cfg.LOADER.SAMPLER.TYPE == "iid":
         return DomainSequenceIID(data_source)

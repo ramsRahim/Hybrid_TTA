@@ -235,3 +235,81 @@ class DUA(BaseAdapter):
         for bn in self._bns:
             bn.eval()
         return model(batch_data)
+
+
+class TTNStyle(BaseAdapter):
+    """TTN (Lim et al., ICLR 2023): per-layer interpolation between source
+    (CBN) and test-batch (TBN) normalization statistics.
+
+    TTN's insight is the same one that motivates this paper -- TBN assumes
+    large i.i.d. test batches and degrades without them -- and its remedy is
+    to interpolate per BN layer according to that layer's domain-shift
+    sensitivity:
+
+        mu_l = (1-a_l) mu_src_l + a_l mu_batch_l,     likewise for variance.
+
+    The released paper learns a_l by backpropagation on augmented SOURCE data
+    before deployment; no public implementation was available to us, so we
+    re-implement the mechanism and set a_l from the same quantity the paper
+    prescribes -- measured per-layer shift sensitivity -- read from the
+    sensitivity file produced by calibrate_sites.py --criterion shiftmag,
+    normalized to [0, A_MAX]. TTN_SCALE globally scales a_l so the baseline
+    can be swept to its own best operating point rather than judged at one
+    arbitrary setting.
+
+    Note what this shares with, and how it differs from, StreamNorm: TTN still
+    normalizes with the CURRENT TEST BATCH's statistics (weighted by a_l),
+    whereas StreamNorm replaces them with stream-accumulated, domain-
+    conditioned estimates and never reads a batch statistic.
+    """
+
+    def __init__(self, cfg, model, optimizer=None):
+        super().__init__(cfg, model, optimizer)
+
+    def configure_model(self, model: nn.Module):
+        model.requires_grad_(False)
+        path = self.cfg.ADAPTER.TTN.SENS_FILE
+        sens = {}
+        if path:
+            blob = torch.load(path, map_location="cpu")
+            sens = blob.get("scores", {})
+        if sens:
+            lo, hi = min(sens.values()), max(sens.values())
+            rng = max(hi - lo, 1e-8)
+        patched = 0
+        for name, m in model.named_modules():
+            if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)):
+                if sens:
+                    a = (sens.get(name, lo) - lo) / rng          # in [0,1]
+                else:
+                    a = 0.5                                       # uniform fallback
+                a = min(self.cfg.ADAPTER.TTN.A_MAX,
+                        a * self.cfg.ADAPTER.TTN.SCALE)
+                m.register_buffer("src_mean", m.running_mean.clone())
+                m.register_buffer("src_var", m.running_var.clone())
+                m.ttn_alpha = float(a)
+                m.forward = _ttn_forward(m)
+                patched += 1
+        assert patched > 0, "TTN requires BatchNorm layers"
+        return model
+
+    @torch.no_grad()
+    def forward_and_adapt(self, batch_data, model, optimizer):
+        model.eval()
+        return model(batch_data)
+
+
+def _ttn_forward(bn):
+    def forward(x):
+        dims = [0] + list(range(2, x.dim()))
+        b_mean = x.mean(dim=dims)
+        b_var = x.var(dim=dims, unbiased=False)
+        a = bn.ttn_alpha
+        mean = (1 - a) * bn.src_mean + a * b_mean
+        var = (1 - a) * bn.src_var + a * b_var
+        shape = [1, -1] + [1] * (x.dim() - 2)
+        y = (x - mean.view(shape)) / torch.sqrt(var.view(shape) + bn.eps)
+        if bn.weight is not None:
+            y = y * bn.weight.view(shape) + bn.bias.view(shape)
+        return y
+    return forward

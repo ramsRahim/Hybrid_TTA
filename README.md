@@ -16,11 +16,14 @@ Key components (all label-free):
 - **ViT reference**: `calibrate_vit_blocks.py` computes clean per-position
   block statistics once, offline, from unlabeled source images.
 
-## Run
+## Run (the final configuration, identical on every dataset and architecture)
 ```bash
+python calibrate_sites.py --backbone wrn --n 1024 --contam-frac 0.05   # once per backbone, unlabeled clean images
 python ptta.py -acfg configs/adapter/protoneo.yaml -dcfg configs/dataset/cifar10.yaml \
-    OUTPUT_DIR output/demo ADAPTER.PROTONEO.AUTO_RATE True
+    OUTPUT_DIR output/demo ADAPTER.PROTONEO.DEEP True ADAPTER.PROTONEO.MODE proto \
+    ADAPTER.PROTONEO.LAMBDA_FIXED 1.0 ADAPTER.PROTONEO.DEEP_MOMENTUM 0.0002 ADAPTER.PROTONEO.SITE_RULE probe
 ```
+One estimator rate (2e-4 per sample), one site rule (the label-free probe), no per-benchmark tuning.
 The method lives in `core/adapter/protoneo.py`; defaults and documentation of
 every knob are in `core/configs/defaults.py`. Evaluated under the PTTA
 protocol (RoTTA, CVPR 2023); baselines (T3A, LAME, BN-adapt, DUA, Tent,

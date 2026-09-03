@@ -117,6 +117,29 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backbone", choices=["wrn", "resnext", "vit", "convnext", "swin", "resnet50"], required=True)
     ap.add_argument("--n", type=int, default=768)
+    ap.add_argument("--criterion", default="agreement",
+                    choices=["agreement", "shiftmag"],
+                    help="agreement: paired-agreement probe (ours). "
+                         "shiftmag: rank sites by normalised shift magnitude "
+                         "||dmu|| / ||sigma||, the criterion prior "
+                         "normalisation-selection work (TTN, GALA, "
+                         "channel-selective BN) keys on. Size-matched to the "
+                         "agreement probe's selection for a like-for-like test.")
+    ap.add_argument("--contam-frac", type=float, default=0.0,
+                    help="Blob-realistic content control. 0 = legacy 50/50 "
+                         "class-disjoint split. >0: measure contamination "
+                         "harm against a FEW-CLASS subset holding this "
+                         "fraction of the images (repeated over random "
+                         "subsets), matching the class concentration a "
+                         "temporally correlated stream actually feeds the "
+                         "estimator. Sites whose statistics are class-"
+                         "dominated (high between-class rank, cf. MM++) are "
+                         "penalised in proportion to how badly a label blob "
+                         "would contaminate their running mean.")
+    ap.add_argument("--contam-reps", type=int, default=4)
+    ap.add_argument("--match-size", type=int, default=0,
+                    help="shiftmag only: keep this many sites (0 = read the "
+                         "agreement probe's count from the saved file)")
     args = ap.parse_args()
 
     torch.set_grad_enabled(False)
@@ -168,6 +191,37 @@ def main():
             h.remove()
         return torch.cat(preds), stats
 
+    if args.criterion == "shiftmag":
+        # Rank by how far each site's statistics MOVE under shift, relative to
+        # the site's own spread -- no agreement signal, no content control.
+        mags = {}
+        for shift in ("unoise", "boxblur"):
+            gen = torch.Generator().manual_seed(7)
+            xs = synth_shift(x, shift, gen)
+            _pc, cst = preds_and_stats(x, collect=True)
+            _ps, sst = preds_and_stats(xs, collect=True)
+            for i, (name, _m, _k) in enumerate(sites):
+                d = (sst[i] - cst[i]).float()
+                scale = cst[i].float().std().clamp_min(1e-6)
+                mags.setdefault(name, []).append(float(d.norm() / scale))
+        score = {n: sum(v) / len(v) for n, v in mags.items()}
+        k = args.match_size
+        if k == 0:
+            prev = torch.load(os.path.join("ckpt", "ln_stats",
+                                           f"sites_{args.backbone}.pt"),
+                              map_location="cpu")
+            k = len(prev["selected"])
+        ranked = sorted(score, key=lambda n: -score[n])
+        sel = ranked[:k]
+        out = os.path.join("ckpt", "ln_stats", f"sites_{args.backbone}_shiftmag.pt")
+        torch.save({"backbone": args.backbone, "selected": sel,
+                    "scores": score, "criterion": "normalised shift magnitude"}, out)
+        print(f"shift-magnitude criterion: kept {k}/{len(sites)}")
+        for n in ranked[:6]:
+            print(f"   {n:<24}{score[n]:>9.3f}")
+        print(f"saved {out}")
+        return
+
     print(f"{args.backbone}: {len(sites)} sites, {len(x)} paired images")
     results = {name: [] for name, _m, _k in sites}
     shifts_run = []
@@ -195,21 +249,39 @@ def main():
     # content difference; applying it is pure harm, and the harm per site
     # measures how contaminated that site's deployed estimate will be.
     pred_all, _ = preds_and_stats(x)
-    maskA = (pred_all % 2 == 0)
-    xA, xB = x[maskA], x[~maskA]
-    _pA, statsA = preds_and_stats(xA, collect=True)
-    _pB, statsB = preds_and_stats(xB, collect=True)
-    predA_base, _ = preds_and_stats(xA)
-    print("\n[content control] class-disjoint clean split "
-          f"({int(maskA.sum())} vs {int((~maskA).sum())} images)")
+    content = {name: 0.0 for name, _m, _k in sites}
+    if args.contam_frac <= 0:
+        splits = [(pred_all % 2 == 0)]
+        print("\n[content control] class-disjoint clean split")
+    else:
+        # Few-class subsets: pick predicted classes until ~contam_frac of the
+        # images are covered. This is the regime a correlated stream imposes.
+        g = torch.Generator().manual_seed(11)
+        classes = pred_all.unique()
+        target = int(args.contam_frac * len(x))
+        splits = []
+        for r in range(args.contam_reps):
+            perm = classes[torch.randperm(len(classes), generator=g)]
+            mask = torch.zeros(len(x), dtype=torch.bool)
+            for c in perm:
+                mask |= (pred_all == c)
+                if int(mask.sum()) >= target:
+                    break
+            splits.append(mask)
+        print(f"\n[content control] blob-realistic: {args.contam_reps} few-class "
+              f"subsets of ~{target} images ({args.contam_frac:.0%})")
     print(f"{'site':<22} {'harm':>8}")
-    content = {}
-    for i, (name, _m, kind) in enumerate(sites):
-        delta = (statsA[i] - statsB[i]).cuda()
-        predA_corr, _ = preds_and_stats(xA, correction=(i, delta))
-        harm = float((predA_corr == predA_base).float().mean()) - 1.0
-        content[name] = harm
-        print(f"{name:<22} {harm:>+8.4f}")
+    for maskA in splits:
+        xA, xB = x[maskA], x[~maskA]
+        _pA, statsA = preds_and_stats(xA, collect=True)
+        _pB, statsB = preds_and_stats(xB, collect=True)
+        predA_base, _ = preds_and_stats(xA)
+        for i, (name, _m, kind) in enumerate(sites):
+            delta = (statsA[i] - statsB[i]).cuda()
+            predA_corr, _ = preds_and_stats(xA, correction=(i, delta))
+            content[name] += (float((predA_corr == predA_base).float().mean()) - 1.0) / len(splits)
+    for name, _m, _k in sites:
+        print(f"{name:<22} {content[name]:>+8.4f}")
 
     order = [k for k in SHIFT_FAMILY if k in shifts_run]
     fams = ["pixel", "style"]
@@ -230,7 +302,8 @@ def main():
         tag = ",".join(f for f in fams if name in sel[f])
         print(f"{name:<22} " + " ".join(f"{per[f]:>+9.4f}" for f in fams)
               + f"{allnet:>+9.4f}   {tag}")
-    out = os.path.join("ckpt", "ln_stats", f"sites_{args.backbone}.pt")
+    suffix = "_blob" if args.contam_frac > 0 else ""
+    out = os.path.join("ckpt", "ln_stats", f"sites_{args.backbone}{suffix}.pt")
     torch.save({"backbone": args.backbone, "gains": results, "shifts": order,
                 "content_harm": content, "selected": sel["all"],
                 "selected_by_family": {f: sel[f] for f in fams}}, out)

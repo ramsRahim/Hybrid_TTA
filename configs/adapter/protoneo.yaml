@@ -13,17 +13,18 @@ ADAPTER:
   PROTONEO:
     MODE: "proto"          # proto = per-domain cache (default) | neo = one global cache
     DEEP: True
+    SITE_RULE: "probe"     # blob-control pooled-family probe sites for this backbone
     DEEP_MOMENTUM: 0.0002  # best single rate across CIFAR cells (worst-case loss 1.04)
     NUM_PROTOTYPES: 16
     FEAT_MOMENTUM: 0.0004   # PER-SAMPLE (~0.05 at B=128)
     KEY_MOMENTUM: 0.05
     SMOOTH_RHO: 0.99
-    TAU_NEW: 1.0          # calibrate per benchmark from observed between-domain distances
+    TAU_NEW: 1.0
     WARMUP_SAMPLES: 256
     COUNT_PRIOR: 128
     CONF_MARGIN: 0.0
     SHRINK_PRIOR: -1.0    # frequency mean (label-free). >=0 turns on class balancing (try ~0.6*C at large C)
-    LAMBDA_FIXED: 0.0
+    LAMBDA_FIXED: 1.0      # final method: deep cache only, no last-layer term
     GAMMA: 0.0
 
 LOADER:

@@ -112,6 +112,14 @@ class ProtoNEO(BaseAdapter):
         self.ln_mean_only = pcfg.LN_MEAN_ONLY
         self.site_file = pcfg.SITE_FILE
         self.site_family = pcfg.SITE_FAMILY
+        self.site_rule = pcfg.SITE_RULE          # "" | "last_third" | "probe"
+        if self.site_rule == "probe" and not self.site_file:
+            # the blob-control, pooled-family probe file for this backbone
+            arch = cfg.MODEL.ARCH.lower()
+            key = ("vit" if "vit" in arch else "resnet50" if "resnet50" in arch
+                   else "resnext" if "resnext" in arch else "wrn")
+            self.site_file = os.path.join("ckpt", "ln_stats", f"sites_{key}_blob.pt")
+            self.site_family = "all"
         self.spawn_inherit = pcfg.SPAWN_INHERIT
         self.tau_mode = pcfg.TAU_MODE
         self.tau_k = pcfg.TAU_K
@@ -215,6 +223,15 @@ class ProtoNEO(BaseAdapter):
         the same self-consistency batch-statistic adaptation relies on.
         """
         self._deep_sites = []
+        if self.site_rule == "last_third":
+            # One architecture-agnostic rule: correct the last third of the
+            # network's candidate sites, in forward order. No probe, no labels,
+            # no clean images, no shift-family prior.
+            names = [n for n, m in self.model.named_modules()
+                     if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))]
+            keep = names[-math.ceil(len(names) / 3):]
+            self._site_selected = set(keep)
+            self.logger.info(f"[ProtoNEO] site rule last_third: {len(keep)}/{len(names)} BN sites")
         for mod_name, module in self.model.named_modules():
             if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d)):
                 if self._site_selected is not None and mod_name not in self._site_selected:
@@ -277,7 +294,11 @@ class ProtoNEO(BaseAdapter):
         key = "pos" if self.vit_variant == "pos" else "raw"
         blocks = list(self.model.blocks)
         vit_blocks = list(self.vit_blocks)
-        if self._site_selected is not None:
+        if self.site_rule == "last_third":
+            nb = len(blocks)
+            vit_blocks = list(range(nb - math.ceil(nb / 3), nb))
+            self.logger.info(f"[ProtoNEO] site rule last_third: blocks {vit_blocks}")
+        elif self._site_selected is not None:
             vit_blocks = sorted(int(n.replace("block", "")) for n in self._site_selected
                                 if n.startswith("block"))
             self.logger.info(f"[ProtoNEO] site file overrides VIT_BLOCKS -> {vit_blocks}")

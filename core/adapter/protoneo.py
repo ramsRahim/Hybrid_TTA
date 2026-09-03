@@ -39,7 +39,8 @@ class _Prototype:
         self.deep_mu = None    # E[x] per site
         self.deep_sq = None    # E[x^2] per site
         self.deep_n = 0
-        self.class_mean = torch.zeros(num_class, feat_dim, device=device)
+        self.class_mean = (torch.zeros(num_class, feat_dim, device=device)
+                           if feat_dim else None)
         self.class_count = torch.zeros(num_class, device=device)
         self.update_count = torch.zeros(num_class, device=device)
         self.hist = torch.zeros(num_class, device=device)        # EMA label histogram
@@ -120,6 +121,11 @@ class ProtoNEO(BaseAdapter):
                    else "resnext" if "resnext" in arch else "wrn")
             self.site_file = os.path.join("ckpt", "ln_stats", f"sites_{key}_blob.pt")
             self.site_family = "all"
+        # The last-layer re-centering term (and everything that exists only
+        # to serve it: class means, its logit shift, the marginal-entropy
+        # reliability score) is off when its fused weight is 1. The method
+        # is then the deep cache alone, and a prototype is evicted by recency.
+        self.last_layer = self.mode != "proto" or self.lambda_fixed < 1.0
         self.spawn_inherit = pcfg.SPAWN_INHERIT
         self.tau_mode = pcfg.TAU_MODE
         self.tau_k = pcfg.TAU_K
@@ -589,7 +595,8 @@ class ProtoNEO(BaseAdapter):
     def _spawn(self, query, dist=float("nan")):
         if len(self.prototypes) >= self.max_prototypes:
             scores = [
-                p.reliability * math.exp(-(self.step - p.last_used) / self.recency_halflife)
+                (p.reliability if self.last_layer else 1.0)
+                * math.exp(-(self.step - p.last_used) / self.recency_halflife)
                 for p in self.prototypes
             ]
             evict = scores.index(min(scores))
@@ -600,7 +607,8 @@ class ProtoNEO(BaseAdapter):
         # A fresh prototype's covariance prior is unit: signatures are
         # standardized, so unit variance IS the stream-wide spread, and its
         # acceptance region is sane before it has estimated one of its own.
-        proto = _Prototype(query, self.num_class, self.feat_dim, query.device,
+        proto = _Prototype(query, self.num_class,
+                           self.feat_dim if self.last_layer else None, query.device,
                            self.step, key_var=torch.ones_like(query))
         self.prototypes.append(proto)
         self.spawn_count += 1
@@ -820,7 +828,8 @@ class ProtoNEO(BaseAdapter):
         if deep_ok and self.mode != "proto" and warm and not blocked:
             if self._global_proto is None:
                 self._global_proto = _Prototype(
-                    query, self.num_class, self.feat_dim or 1, query.device, self.step)
+                    query, self.num_class,
+                    (self.feat_dim or 1) if self.last_layer else None, query.device, self.step)
             deep_scope = self._global_proto
         self._deep_active = deep_scope if deep_ok else None
         self._deep_record = {} if (deep_ok and (deep_scope is not None
@@ -836,6 +845,10 @@ class ProtoNEO(BaseAdapter):
                 if deep_scope is not None:
                     self._deep_update(deep_scope, observed, batch_data.size(0))
         self._deep_active = self._deep_record = None
+
+        if not self.last_layer:
+            # Deep-only method: the conditioned forward pass IS the output.
+            return torch.log_softmax(logits_raw, dim=1)
 
         if self.global_class_mean is None:
             self._lazy_init(h)

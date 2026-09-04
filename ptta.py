@@ -1,3 +1,4 @@
+import os
 import logging
 import torch
 import argparse
@@ -27,12 +28,20 @@ def testTimeAdaptation(cfg):
     loader, processor = build_loader(cfg, cfg.CORRUPTION.DATASET, cfg.CORRUPTION.TYPE, cfg.CORRUPTION.SEVERITY)
 
     tbar = tqdm(loader)
+    route_trace = []  # (domain, cache entry) per batch, for routing diagnostics
     for batch_id, data_package in enumerate(tbar):
         data, label, domain = data_package["image"], data_package['label'], data_package['domain']
         if len(label) == 1 and cfg.TEST.BATCH_SIZE > 1:
             continue  # ignore the final single point (breaks batch-statistic methods)
         data, label = data.cuda(), label.cuda()
+        d0 = domain[0] if isinstance(domain, (list, tuple)) else domain.flatten()[0]
+        dom = d0 if isinstance(d0, str) else int(d0)
+        if getattr(cfg.ADAPTER, 'PROTONEO', None) is not None and cfg.ADAPTER.PROTONEO.ORACLE_ROUTE \
+                and hasattr(tta_model, 'oracle_domain'):
+            tta_model.oracle_domain = dom
         output = tta_model(data)
+        if hasattr(tta_model, 'last_entry'):
+            route_trace.append((dom, int(tta_model.last_entry)))
         predict = torch.argmax(output, dim=1)
         accurate = (predict == label)
         processor.process(accurate, domain)
@@ -43,6 +52,10 @@ def testTimeAdaptation(cfg):
                 tbar.set_postfix(acc=processor.cumulative_acc())
 
     processor.calculate()
+    if route_trace:
+        import json
+        with open(os.path.join(cfg.OUTPUT_DIR, 'routing.json'), 'w') as f:
+            json.dump(route_trace, f)
 
     logger.info(f"All Results\n{processor.info()}")
 

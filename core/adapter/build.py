@@ -18,6 +18,9 @@ def build_adapter(cfg) -> type(BaseAdapter):
         return BNAdapt
     elif cfg.ADAPTER.NAME == "tent":
         return Tent
+    elif cfg.ADAPTER.NAME == "note":
+        from .note import NOTE
+        return NOTE
     elif cfg.ADAPTER.NAME == "dua":
         return DUA
     elif cfg.ADAPTER.NAME == "ttn":

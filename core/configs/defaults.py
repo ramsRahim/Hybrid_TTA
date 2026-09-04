@@ -158,6 +158,7 @@ _C.ADAPTER.PROTONEO.TAU_MODE = "fixed"  # fixed: use TAU_NEW | auto: calibrate l
 #                                          stream (median + TAU_K x MAD of the first TAU_WARM
 #                                          query-to-nearest-key distances; no spawning meanwhile)
 _C.ADAPTER.PROTONEO.TAU_K = 4.0
+_C.ADAPTER.PROTONEO.ORACLE_ROUTE = False  # diagnostic: route by the true domain id instead of the signature
 _C.ADAPTER.PROTONEO.TAU_WARM = 100
 _C.ADAPTER.PROTONEO.TAU_NEW = 1.0  # spawn threshold (per-dim RMS z-score)
 _C.ADAPTER.PROTONEO.WARMUP_SAMPLES = 256  # N_warm before correction is applied
@@ -196,6 +197,14 @@ _C.ADAPTER.TTN = CN()
 _C.ADAPTER.TTN.SENS_FILE = ""   # per-layer shift-sensitivity scores (calibrate_sites.py --criterion shiftmag)
 _C.ADAPTER.TTN.SCALE = 1.0      # global scale on alpha, swept so TTN is judged at its own best
 _C.ADAPTER.TTN.A_MAX = 1.0
+
+_C.ADAPTER.NOTE = CN()
+_C.ADAPTER.NOTE.IABN_K = 4.0       # official CIFAR setting
+_C.ADAPTER.NOTE.BN_MOMENTUM = 0.01
+_C.ADAPTER.NOTE.MEMORY_SIZE = 64
+_C.ADAPTER.NOTE.UPDATE_EVERY = 64
+_C.ADAPTER.NOTE.TEMPERATURE = 1.0
+_C.ADAPTER.NOTE.SKIP_THRES = 1
 
 _C.ADAPTER.BNADAPT = CN()
 _C.ADAPTER.BNADAPT.PRIOR = 16.0  # source-sample-equivalent weight N (0 = batch stats only)

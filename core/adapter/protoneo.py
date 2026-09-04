@@ -127,6 +127,12 @@ class ProtoNEO(BaseAdapter):
         # is then the deep cache alone, and a prototype is evicted by recency.
         self.last_layer = self.mode != "proto" or self.lambda_fixed < 1.0
         self.spawn_inherit = pcfg.SPAWN_INHERIT
+        # Routing diagnostics: the entry used for the last batch, and an
+        # optional oracle that routes by the true domain id (set per batch
+        # by the driver) instead of the signature. Diagnostic only.
+        self.last_entry = -1
+        self.oracle_domain = None
+        self._oracle_map = {}
         self.tau_mode = pcfg.TAU_MODE
         self.tau_k = pcfg.TAU_K
         self.tau_warm = pcfg.TAU_WARM
@@ -676,6 +682,16 @@ class ProtoNEO(BaseAdapter):
                 f"(median {float(med):.3f} + {self.tau_k} x MAD {float(mad):.3f}, "
                 f"{len(self._tau_obs)} batches)")
 
+    def _oracle_retrieve(self, query):
+        """Route by the true domain id: one entry per domain, no key logic."""
+        dom = self.oracle_domain
+        if dom not in self._oracle_map:
+            self._spawn(query)
+            self._oracle_map[dom] = self.prototypes[-1]
+        proto = self._oracle_map[dom]
+        proto.last_used = self.step
+        return proto
+
     def _retrieve(self, query, z_batch):
         if not self.prototypes:
             return self._spawn(query)
@@ -818,7 +834,12 @@ class ProtoNEO(BaseAdapter):
         blocked = self._near_negative(query) if self.neg_cache else False
         proto = None
         if warm and not blocked and self.mode == "proto":
-            proto = self._retrieve(query, z_batch)
+            if self.oracle_domain is not None:
+                proto = self._oracle_retrieve(query)
+            else:
+                proto = self._retrieve(query, z_batch)
+        self.last_entry = -1 if proto is None else next(
+            i for i, p in enumerate(self.prototypes) if p is proto)
 
         # Site statistics need enough samples per step to be estimable; below
         # that the deep correction is skipped entirely and the method falls
@@ -847,8 +868,9 @@ class ProtoNEO(BaseAdapter):
         self._deep_active = self._deep_record = None
 
         if not self.last_layer:
-            # Deep-only method: the conditioned forward pass IS the output.
-            return torch.log_softmax(logits_raw, dim=1)
+            # Deep-only method: the conditioned forward pass IS the output
+            # (same numerics as the general path: log of the clamped softmax).
+            return torch.log(torch.softmax(logits_raw, dim=1) + 1e-12)
 
         if self.global_class_mean is None:
             self._lazy_init(h)

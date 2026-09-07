@@ -39,7 +39,8 @@ def image_paths(root, n):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True)
-    ap.add_argument("--data", default="/home/rahim/exp/Data/imagenet/val")
+    ap.add_argument("--data", default="/home/rahim/exp/Data/imagenet/train",
+                    help="clean images for the reference; the TRAINING split, so no test-stream image has a clean counterpart here")
     ap.add_argument("--n", type=int, default=5000)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--degrade", type=int, default=0)

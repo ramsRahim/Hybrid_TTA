@@ -158,6 +158,9 @@ _C.ADAPTER.PROTONEO.TAU_MODE = "fixed"  # fixed: use TAU_NEW | auto: calibrate l
 #                                          stream (median + TAU_K x MAD of the first TAU_WARM
 #                                          query-to-nearest-key distances; no spawning meanwhile)
 _C.ADAPTER.PROTONEO.TAU_K = 4.0
+_C.ADAPTER.PROTONEO.DEEP_VAR_BLEND = "linear"  # linear | geometric | std | none: how the cached
+#   variance is mixed with the source variance. A domain acts multiplicatively on a channel's scale,
+#   so a geometric mix is the natural one; "none" bounds what the second moment is worth at all.
 _C.ADAPTER.PROTONEO.ORACLE_ROUTE = False  # diagnostic: route by the true domain id instead of the signature
 _C.ADAPTER.PROTONEO.TAU_WARM = 100
 _C.ADAPTER.PROTONEO.TAU_NEW = 1.0  # spawn threshold (per-dim RMS z-score)

@@ -44,8 +44,10 @@ def clean_cifar(n, which="cifar10"):
     return torch.stack([ds[i][0] for i in idx])
 
 
-def clean_imagenet(n, size, mean, std):
-    root = "/home/rahim/exp/Data/imagenet/val"
+def clean_imagenet(n, size, mean, std, root=None):
+    # Calibration images come from the TRAINING split so that no clean
+    # counterpart of a test-stream image (ImageNet-C = corrupted val) is used.
+    root = root or os.environ.get("IMAGENET_CLEAN_ROOT", "/home/rahim/exp/Data/imagenet/train")
     paths = []
     for dirpath, _d, files in os.walk(root):
         for f in files:

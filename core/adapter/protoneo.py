@@ -114,6 +114,7 @@ class ProtoNEO(BaseAdapter):
         self.site_file = pcfg.SITE_FILE
         self.site_family = pcfg.SITE_FAMILY
         self.site_rule = pcfg.SITE_RULE          # "" | "last_third" | "probe"
+        self.var_blend = pcfg.DEEP_VAR_BLEND
         if self.site_rule == "probe" and not self.site_file:
             # the blob-control, pooled-family probe file for this backbone
             arch = cfg.MODEL.ARCH.lower()
@@ -418,6 +419,28 @@ class ProtoNEO(BaseAdapter):
             return (1 - a) * out + a * mapped
         return hook
 
+    def _blend_var(self, src_var, d_var, a):
+        """Mix the cached variance with the source variance.
+
+        The default is linear. A shift acts on a channel's scale
+        multiplicatively, so a geometric mix (equivalently, linear in log
+        variance) is the natural interpolation and is what a log-normal prior
+        centred on the source gives; "std" is linear in the standard
+        deviation, and "none" leaves the source scale untouched, which bounds
+        what the second moment contributes.
+        """
+        if self.var_blend == "linear":
+            return (1 - a) * src_var + a * d_var
+        if self.var_blend == "geometric":
+            return torch.exp((1 - a) * torch.log(src_var.clamp_min(1e-5))
+                             + a * torch.log(d_var.clamp_min(1e-5)))
+        if self.var_blend == "std":
+            return ((1 - a) * src_var.clamp_min(1e-5).sqrt()
+                    + a * d_var.clamp_min(1e-5).sqrt()).pow(2)
+        if self.var_blend == "none":
+            return src_var
+        raise ValueError(f"unknown DEEP_VAR_BLEND: {self.var_blend}")
+
     def _deep_forward(self, bn, idx):
         def forward(x):
             dims = [0] + list(range(2, x.dim()))
@@ -435,7 +458,7 @@ class ProtoNEO(BaseAdapter):
                 d_mu = proto.deep_mu[idx]
                 d_var = torch.clamp(proto.deep_sq[idx] - d_mu.pow(2), min=1e-5)
                 mean = (1 - a) * bn.src_mean + a * d_mu
-                var = (1 - a) * bn.src_var + a * d_var
+                var = self._blend_var(bn.src_var, d_var, a)
             if self._deep_record is not None:
                 # First and second RAW moments. Averaging per-batch variances
                 # would converge to the mean WITHIN-batch spread, which at

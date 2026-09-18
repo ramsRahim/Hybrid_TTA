@@ -1,0 +1,8 @@
+d5641056a505b33d3274ec5f1c8e6fd0  final_resnet50.pt
+5f59156afad6b03a6bc504e60d58205b  final_resnext.pt
+68c52f748a2da58110d1eb1caf2a8e8c  final_vit.pt
+514cd8676e25b2163c4448b9dd713df5  final_wrn.pt
+65384adc88defc014b4c9313697a0d2a  sites_resnet50_rend.pt
+b9e27cc1e8952b520e820afc67074523  sites_resnext_blob.pt
+cc0be1e6ff5412693702c5b83b5d86c1  sites_vit_rend.pt
+e625aed09b78200379fb439bd8323447  sites_wrn_blob.pt

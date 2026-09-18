@@ -52,6 +52,8 @@ def testTimeAdaptation(cfg):
                 tbar.set_postfix(acc=processor.cumulative_acc())
 
     processor.calculate()
+    if hasattr(tta_model, 'log_entry_counts'):
+        tta_model.log_entry_counts()
     if route_trace:
         import json
         with open(os.path.join(cfg.OUTPUT_DIR, 'routing.json'), 'w') as f:

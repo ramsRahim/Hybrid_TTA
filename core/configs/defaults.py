@@ -136,6 +136,30 @@ _C.ADAPTER.PROTONEO.SPAWN_INHERIT = 0.0  # 0 = a new domain starts from the SOUR
 #                                          estimate, inheriting that share of its sample count. Single-pass
 #                                          streams pay a cold start on every one of 15 domains and never
 #                                          warm up, which is why we trail on std but lead on rec4x5.
+_C.ADAPTER.PROTONEO.HIER_PRIOR = 0.0  # n_delta of the hierarchical global+local cache (0 = off).
+#                                          The state a domain entry APPLIES is theta_global + w (theta_j -
+#                                          theta_global) with w = n_own/(n_own + n_delta), n_own the samples the
+#                                          entry itself has folded in: a young entry behaves like the stream-wide
+#                                          estimator, a mature one recovers its own residual. Applies to both raw
+#                                          moments on BN sites and to the per-position mean on ViT blocks.
+_C.ADAPTER.PROTONEO.VIT_LAMBDA = 0.25  # multiplier on the INTERMEDIATE ViT block correction only.
+#   With the final feature site active, a mean correction there already removes any common displacement the
+#   intermediate sites introduce, so what survives is how they move examples relative to one another. This
+#   knob measures that incremental value: lambda 0 = final-only, 1 = the current method.
+_C.ADAPTER.PROTONEO.EFF_COUNT = False  # Cap the count that drives the blend at the EMA's effective
+#   sample size N_eff = (2-eta)/eta. With a per-sample rate the estimator has FINITE memory (about 10,000
+#   samples at eta=2e-4), but n counts an entry's whole lifetime, so on a 50,000-image domain the blend
+#   reaches 0.75-0.9 while the estimate behind it is still worth ~10,000 samples. Capping n at N_eff makes
+#   the strength schedule agree with the estimator's memory instead of with its exposure.
+_C.ADAPTER.PROTONEO.RESET_ON_REVISIT = False  # Control for the recurrence claim: when an entry is
+#   retrieved after a gap (it was not the active entry on the previous batch), reset its cached moments to
+#   their SOURCE initialisation while PRESERVING its counters, so the correction strength schedule and the
+#   routing are identical to the retained arm and only the retained statistics differ.
+_C.ADAPTER.PROTONEO.SITE_GATES = ""  # "" hard H_l | "soft" v_l | "restricted" H_l*v_l  # Soft site gates instead of a hard keep/drop. The probe file
+#   stores, per site, the fraction of independent calibration draws in which its net score was positive;
+#   with gates on, a site is installed whenever that fraction is non-zero and its correction is scaled by
+#   it, so a site all draws agree on acts at full strength and a marginal one acts weakly. This targets
+#   the probe's sensitivity to the calibration draw, which is the largest remaining source of variance.
 _C.ADAPTER.PROTONEO.SITE_RULE = "probe"  # "probe": the blob-control pooled-family probe file for this backbone
 #                                     (sites_<backbone>_blob.pt) -- the final method's rule; "last_third": the
 #                                     last third of candidate sites (BN sites on CNNs, blocks on ViT)
@@ -161,6 +185,15 @@ _C.ADAPTER.PROTONEO.TAU_K = 4.0
 _C.ADAPTER.PROTONEO.DEEP_VAR_BLEND = "linear"  # linear | geometric | std | none: how the cached
 #   variance is mixed with the source variance. A domain acts multiplicatively on a channel's scale,
 #   so a geometric mix is the natural one; "none" bounds what the second moment is worth at all.
+_C.ADAPTER.PROTONEO.TRANSPORT = "linear"  # linear (today: blend source/domain moments, DEEP_VAR_BLEND rule)
+#   | affine: shift coordinates theta = m_t - m_s, phi = log sigma_t - log sigma_s and the transport
+#   z' = m_t - a*theta + exp(-a*phi)*(z - m_t) applied before the SOURCE normalization: identity at a = 0,
+#   exact moment matching at a = 1, scale interpolated in the log domain. DEEP_VAR_BLEND is then unused.
+_C.ADAPTER.PROTONEO.VIT_SCALE = False  # ViT: also transport the per-position/channel SCALE with the same
+#   log-scale rule (today: mean only). Needs the reference second moment: calibrate_vit_blocks.py --out
+#   ckpt/ln_stats/<arch>_blocks_sq.pt (the mean-only reference file is left untouched).
+_C.ADAPTER.PROTONEO.PHI_MAX = 0.0  # clamp on |phi| = |log sigma_t - log sigma_s| for the affine / VIT_SCALE
+#   transports, i.e. the per-channel rescale is bounded to exp(+-a*PHI_MAX); 0 = no clamp.
 _C.ADAPTER.PROTONEO.ORACLE_ROUTE = False  # diagnostic: route by the true domain id instead of the signature
 _C.ADAPTER.PROTONEO.TAU_WARM = 100
 _C.ADAPTER.PROTONEO.TAU_NEW = 1.0  # spawn threshold (per-dim RMS z-score)
@@ -175,6 +208,15 @@ _C.ADAPTER.PROTONEO.LAMBDA_MAX = 0.9  # ceiling on the raw-prediction weight
 _C.ADAPTER.PROTONEO.LAMBDA_FIXED = 1.0  # 1.0 = no last-layer re-centering term (final method; the deep
 #                                        cache alone). 0.0 re-enables the term (appendix ablation only)
 _C.ADAPTER.PROTONEO.GAMMA = 0.0  # cached class-prior fusion, ablation only
+# H6: the classifier INPUT (penultimate / CLS feature) as one more cached site. Unlike the deleted
+# last-layer term above (a logit shift toward a ZERO mean at full strength), this is a feature-space
+# correction against a clean-SOURCE reference (calibrate_final_site.py -> ckpt/ln_stats/final_<backbone>.pt),
+# warmed in and capped by the same blend a as every other site:  h' = h - min(1, w a) (m_j - m_ref).
+_C.ADAPTER.PROTONEO.FINAL_SITE = True   # cache the classifier-input feature as one more site
+_C.ADAPTER.PROTONEO.FINAL_SITE_WEIGHT = 8.0  # per-site gate w on the blend (effective weight min(1, w*a))
+_C.ADAPTER.PROTONEO.FINAL_SITE_SCALE = False  # also transport the per-dimension scale onto the reference
+_C.ADAPTER.PROTONEO.FINAL_SITE_REF = "source"  # source: clean-image moments | zero: re-center at 0 (NEO-like)
+_C.ADAPTER.PROTONEO.FINAL_SITE_FILE = ""  # reference file; "" = <CKPT_DIR>/ln_stats/final_<backbone>.pt
 _C.ADAPTER.PROTONEO.NEG_CACHE_SIZE = 32  # negative signature ring buffer
 _C.ADAPTER.PROTONEO.NEG_MARGIN = 0.3  # marginal-entropy DROP that stores a negative
 _C.ADAPTER.PROTONEO.TAU_NEG = 0.5  # distance under which a negative disables adaptation

@@ -44,6 +44,10 @@ def main():
     ap.add_argument("--n", type=int, default=5000)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--degrade", type=int, default=0)
+    ap.add_argument("--out", default="",
+                    help="output file (default ckpt/ln_stats/<arch>_blocks[_deg<d>].pt). The file also carries "
+                         "the per-position/per-channel SECOND raw moments (pos_sq, raw_sq) the VIT_SCALE "
+                         "transport needs; write them to a separate _sq.pt so the mean-only reference is untouched")
     args = ap.parse_args()
 
     import timm
@@ -63,15 +67,20 @@ def main():
     blocks = list(model.blocks)
     pos = [None] * len(blocks)
     raw = [None] * len(blocks)
+    pos_sq = [None] * len(blocks)     # E[x^2], same reduction as pos / raw
+    raw_sq = [None] * len(blocks)
     seen = [0] * len(blocks)
 
     def mk(i):
         def hook(_m, _inp, out):
             B = out.shape[0]
             p, r = out.mean(dim=0), out.mean(dim=(0, 1))
+            p2, r2 = out.pow(2).mean(dim=0), out.pow(2).mean(dim=(0, 1))
             w = B / (seen[i] + B)
             pos[i] = p if pos[i] is None else pos[i] + (p - pos[i]) * w
             raw[i] = r if raw[i] is None else raw[i] + (r - raw[i]) * w
+            pos_sq[i] = p2 if pos_sq[i] is None else pos_sq[i] + (p2 - pos_sq[i]) * w
+            raw_sq[i] = r2 if raw_sq[i] is None else raw_sq[i] + (r2 - raw_sq[i]) * w
             seen[i] += B
         return hook
     for i, b in enumerate(blocks):
@@ -84,10 +93,11 @@ def main():
         chunk = [tf(Image.open(p).convert("RGB")) for p in paths[i:i + args.batch]]
         model(torch.stack(chunk).cuda())
 
-    out = os.path.join("ckpt", "ln_stats", f"{args.arch}_blocks{tag}.pt")
+    out = args.out or os.path.join("ckpt", "ln_stats", f"{args.arch}_blocks{tag}.pt")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     torch.save({"arch": args.arch, "n_images": len(paths), "degrade": args.degrade,
-                "pos": [p.cpu() for p in pos], "raw": [r.cpu() for r in raw]}, out)
+                "pos": [p.cpu() for p in pos], "raw": [r.cpu() for r in raw],
+                "pos_sq": [p.cpu() for p in pos_sq], "raw_sq": [r.cpu() for r in raw_sq]}, out)
     print(f"saved {out} (pos {tuple(pos[0].shape)}, raw {tuple(raw[0].shape)})")
 
 

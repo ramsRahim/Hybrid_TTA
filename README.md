@@ -1,30 +1,56 @@
-# StreamNorm: Forward-Only Test-Time Adaptation by Streaming Activation Statistics
+# StreamNorm
 
-Forward-only test-time adaptation that caches running activation statistics
-per domain -- at BatchNorm sites on CNNs, at residual-stream block outputs on
-ViT -- and normalizes with a blend of cached and reference statistics. No
-gradients, no optimizer, no teacher, no stored samples; works at batch size 1.
+Forward-only test-time adaptation that caches per-domain activation statistics
+and corrects toward fixed source references in one frozen forward pass. No
+gradients, optimizer, teacher, or stored examples.
 
-Key components (all label-free):
-- **Site selection**: `calibrate_sites.py` scores candidate sites by a
-  paired-agreement probe on unlabeled clean images.
-- **Estimator rate**: predicted online from the perplexity of the model's own
-  cumulative prediction marginal (`ADAPTER.PROTONEO.AUTO_RATE True`).
-- **Domain conditioning**: a wavelet-signature-routed cache so recurring
-  domains resume instead of restart; spawn threshold self-calibrates with
-  `ADAPTER.PROTONEO.TAU_MODE auto`.
-- **ViT reference**: `calibrate_vit_blocks.py` computes clean per-position
-  block statistics once, offline, from unlabeled source images.
+## The method
 
-## Run (the final configuration, identical on every dataset and architecture)
+Four components, every constant shared across benchmarks:
+
+1. **Cached statistics.** Raw first and second moments per domain entry at the
+   selected sites, updated at one per-sample rate `eta = 2e-4`, blended with
+   the source reference by `a = min(0.9, n/(n+16384))`, zero for the first 256
+   samples, so a cold entry reproduces the frozen model exactly.
+2. **Three site types, one rule.** BatchNorm sites against their source
+   buffers; ViT block outputs against a clean-source per-position reference at
+   quarter strength (`VIT_LAMBDA 0.25`), LayerNorm untouched; and the
+   classifier's input feature (`FINAL_SITE`, gate `w = 8`), which subsumes
+   latent re-centering as a single-site special case.
+3. **Label-free site selection.** A paired-agreement probe on unlabeled clean
+   source images, penalized by a few-class content-contamination control, with
+   its score averaged over 4 independent draws (`--draws 4`). One draw does not
+   determine the selection.
+4. **Domain routing.** A 12-dimensional wavelet signature retrieves a
+   persistent entry, spawning past `TAU_NEW 1.0`, `K = 16` entries, LRU
+   eviction, with a gated key update.
+
+## Reproducing the paper
+
+The released defaults *are* the reported method — no flags needed:
+
 ```bash
-python calibrate_sites.py --backbone wrn --n 1024 --contam-frac 0.05   # once per backbone, unlabeled clean images
-python ptta.py -acfg configs/adapter/protoneo.yaml -dcfg configs/dataset/cifar10.yaml \
-    OUTPUT_DIR output/demo ADAPTER.PROTONEO.DEEP True ADAPTER.PROTONEO.MODE proto \
-    ADAPTER.PROTONEO.LAMBDA_FIXED 1.0 ADAPTER.PROTONEO.DEEP_MOMENTUM 0.0002 ADAPTER.PROTONEO.SITE_RULE probe
+python ptta.py -acfg configs/adapter/protoneo.yaml -dcfg configs/dataset/cifar10.yaml SEED 42
+# CIFAR-10-C standard, seed 42 -> 72.58
 ```
-One estimator rate (2e-4 per sample), one site rule (the label-free probe), no per-benchmark tuning.
-The method lives in `core/adapter/protoneo.py`; defaults and documentation of
-every knob are in `core/configs/defaults.py`. Evaluated under the PTTA
-protocol (RoTTA, CVPR 2023); baselines (T3A, LAME, BN-adapt, DUA, Tent,
-RoTTA) are included in `core/adapter/`.
+
+Per-backbone site files and feature-site references are read from
+`ckpt/ln_stats/`. Regenerate them with:
+
+```bash
+python calibrate_sites.py      --backbone {wrn,resnext,vit,resnet50} --n 1024 --draws 4 --contam-frac 0.05
+python calibrate_vit_blocks.py --arch <timm-arch> --n 5000     # ViT per-position reference
+python calibrate_final_site.py --backbone {wrn,resnext,vit,resnet50}   # feature-site reference
+```
+
+ImageNet calibration draws clean images from the **training** split
+(`IMAGENET_CLEAN_ROOT`), so no clean counterpart of a test-stream image is used.
+
+## Ablation flags
+
+Every alternative reported in the paper is a flag, default off:
+`SITE_GATES` (soft/restricted site gating), `SPAWN_INHERIT` and `HIER_PRIOR`
+(hierarchical cache prior), `TRANSPORT affine` and `VIT_SCALE` (log-scale
+transport), `EFF_COUNT` (effective-memory cap), `RESET_ON_REVISIT`
+(retained-vs-reset control), `MODE neo` (single global entry, the matched cache
+control), `ORACLE_ROUTE` (routing diagnostic).

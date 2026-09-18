@@ -38,7 +38,8 @@ class _Prototype:
         # lazily on the first forward that routes here.
         self.deep_mu = None    # E[x] per site
         self.deep_sq = None    # E[x^2] per site
-        self.deep_n = 0
+        self.deep_n = 0        # count behind the blend weight (may include an inherited share)
+        self.deep_own = 0      # samples this entry itself has folded in (hierarchical shrinkage)
         self.class_mean = (torch.zeros(num_class, feat_dim, device=device)
                            if feat_dim else None)
         self.class_count = torch.zeros(num_class, device=device)
@@ -111,23 +112,48 @@ class ProtoNEO(BaseAdapter):
         self._vit_mode = False
         self._vit_ref = None
         self.ln_mean_only = pcfg.LN_MEAN_ONLY
+        self.site_gates = str(pcfg.SITE_GATES)
+        assert self.site_gates in ("", "soft", "restricted"), self.site_gates
+        self._support = {}         # per-site draw support, SITE_GATES only
+        self._gate = []            # per-site-index gate, SITE_GATES only
         self.site_file = pcfg.SITE_FILE
+        self._site_provenance = None
         self.site_family = pcfg.SITE_FAMILY
         self.site_rule = pcfg.SITE_RULE          # "" | "last_third" | "probe"
         self.var_blend = pcfg.DEEP_VAR_BLEND
+        arch = cfg.MODEL.ARCH.lower()
+        self._backbone_key = ("vit" if "vit" in arch else "resnet50" if "resnet50" in arch
+                              else "resnext" if "resnext" in arch else "wrn")
+        # H2: shift-coordinate transport. "affine" replaces the moment blend at
+        # BN sites by z' = m_t - a*theta + exp(-a*phi)*(z - m_t) followed by the
+        # SOURCE normalization; VIT_SCALE adds the same log-scale transport to
+        # the ViT block correction, which is otherwise mean-only.
+        self.transport = pcfg.TRANSPORT
+        assert self.transport in ("linear", "affine"), self.transport
+        self.vit_scale = pcfg.VIT_SCALE
+        self.phi_max = pcfg.PHI_MAX
+        self._vit_ref_var = None          # reference variance per site (VIT_SCALE only)
         if self.site_rule == "probe" and not self.site_file:
             # the blob-control, pooled-family probe file for this backbone
-            arch = cfg.MODEL.ARCH.lower()
-            key = ("vit" if "vit" in arch else "resnet50" if "resnet50" in arch
-                   else "resnext" if "resnext" in arch else "wrn")
-            self.site_file = os.path.join("ckpt", "ln_stats", f"sites_{key}_blob.pt")
+            self.site_file = os.path.join("ckpt", "ln_stats", f"sites_{self._backbone_key}_blob.pt")
             self.site_family = "all"
+        # H6: the classifier input as one more cached site (feature-space
+        # correction against a clean-source reference; see _install_final_site).
+        self.final_site = pcfg.FINAL_SITE
+        self.final_weight = pcfg.FINAL_SITE_WEIGHT
+        self.final_scale = pcfg.FINAL_SITE_SCALE
+        self.final_ref_mode = pcfg.FINAL_SITE_REF
+        assert self.final_ref_mode in ("source", "zero"), self.final_ref_mode
+        self.final_site_file = pcfg.FINAL_SITE_FILE
+        self._final_ref = None
+        self._final_idx = None
         # The last-layer re-centering term (and everything that exists only
         # to serve it: class means, its logit shift, the marginal-entropy
         # reliability score) is off when its fused weight is 1. The method
         # is then the deep cache alone, and a prototype is evicted by recency.
         self.last_layer = self.mode != "proto" or self.lambda_fixed < 1.0
         self.spawn_inherit = pcfg.SPAWN_INHERIT
+        self.hier_prior = pcfg.HIER_PRIOR    # n_delta; 0 = the entry's own state is applied as is
         # Routing diagnostics: the entry used for the last batch, and an
         # optional oracle that routes by the true domain id (set per batch
         # by the driver) instead of the signature. Diagnostic only.
@@ -151,8 +177,38 @@ class ProtoNEO(BaseAdapter):
                 self._site_selected = set(by_fam[fam])
             else:
                 self._site_selected = set(blob["selected"])
+            if self.site_gates:
+                sup = blob.get("support")
+                assert sup, f"SITE_GATES needs per-draw support in {self.site_file}"
+                hard = set(blob["selected"])
+                if self.site_gates == "restricted":
+                    # g_l = H_l * v_l: soften an uncertain site the hard rule
+                    # already kept, but never admit one it rejected.
+                    self._support = {k: v for k, v in sup.items()
+                                     if v > 0.0 and k in hard}
+                else:
+                    self._support = {k: v for k, v in sup.items() if v > 0.0}
+                self._site_selected = set(self._support)
+            import hashlib
+            with open(self.site_file, "rb") as _f:
+                _md5 = hashlib.md5(_f.read()).hexdigest()
+            self._site_provenance = {
+                "file": self.site_file, "md5": _md5,
+                "gates": self.site_gates or "hard",
+                "n_selected": len(self._site_selected),
+                "sites": sorted(self._site_selected),
+                "support": {k: round(float(v), 3) for k, v in self._support.items()},
+            }
+            self.logger.info(f"[ProtoNEO] CALIBRATION {self._site_provenance}")
         self.vit_blocks = list(pcfg.VIT_BLOCKS)
         self.vit_variant = pcfg.VIT_VARIANT
+        self.vit_lambda = float(pcfg.VIT_LAMBDA)
+        self.eff_count = bool(pcfg.EFF_COUNT)
+        self.reset_on_revisit = bool(pcfg.RESET_ON_REVISIT)
+        self._src_moments = None   # per-site source initialisation, for the reset arm
+        self._deep_mods = []       # hooked BN modules, in site order
+        # effective sample size of a per-sample EMA at rate eta
+        self._n_eff = (2.0 - self.deep_momentum) / self.deep_momentum if self.deep_momentum > 0 else float('inf')
         self.vit_ref_degrade = pcfg.VIT_REF_DEGRADE
         self._deep_batch_trust = 1.0
         self.route = pcfg.ROUTE
@@ -205,6 +261,8 @@ class ProtoNEO(BaseAdapter):
             if self._install_deep_sites() == 0:
                 raise NotImplementedError(
                     "DEEP found no BatchNorm or LayerNorm sites to cache")
+        if self.final_site:
+            self._install_final_site()
         self.neg_cache = deque(maxlen=pcfg.NEG_CACHE_SIZE)
         self.total_seen = 0
         self.gated_seen = 0
@@ -255,6 +313,12 @@ class ProtoNEO(BaseAdapter):
                 module.register_buffer("src_var", module.running_var.clone())
                 module.forward = self._deep_forward(module, idx)
                 self._deep_sites.append(module.num_features)
+                self._deep_mods.append(module)
+                # SITE_GATES weights a site by the fraction of probe draws that
+                # selected it. Without this the CNN path leaves self._gate empty
+                # and every gate rule silently degrades to the hard one.
+                if self.site_gates:
+                    self._gate.append(self._support.get(mod_name, 1.0))
         if self._deep_sites:
             self.logger.info(
                 f"[ProtoNEO] deep cache over {len(self._deep_sites)} BatchNorm sites "
@@ -306,6 +370,17 @@ class ProtoNEO(BaseAdapter):
                 "run calibrate_vit_blocks.py")
         blob = torch.load(path, map_location="cuda")
         key = "pos" if self.vit_variant == "pos" else "raw"
+        sq_blob = None
+        if self.vit_scale:
+            # The reference SCALE lives in a separate file so the mean-only
+            # reference (and hence the VIT_SCALE=False path) stays untouched.
+            sq_path = path[:-3] + "_sq.pt"
+            if not os.path.isfile(sq_path):
+                raise FileNotFoundError(
+                    f"VIT_SCALE needs the reference second moment at {sq_path}; "
+                    f"run calibrate_vit_blocks.py --out {sq_path}")
+            sq_blob = torch.load(sq_path, map_location="cuda")
+            self._vit_ref_var = []
         blocks = list(self.model.blocks)
         vit_blocks = list(self.vit_blocks)
         if self.site_rule == "last_third":
@@ -322,31 +397,124 @@ class ProtoNEO(BaseAdapter):
         self._vit_mode = True
         for site_i, block_i in enumerate(self.vit_blocks):
             self._vit_ref.append(blob[key][block_i].cuda())
+            self._gate.append(self._support.get(f"block{block_i}", 1.0))
+            if sq_blob is not None:
+                # variance from the sq file's OWN mean, so it is self-consistent
+                mu_r, sq_r = sq_blob[key][block_i].cuda(), sq_blob[key + "_sq"][block_i].cuda()
+                self._vit_ref_var.append(torch.clamp(sq_r - mu_r.pow(2), min=1e-5))
             blocks[block_i].register_forward_hook(self._vit_block_hook(site_i))
             self._deep_sites.append(int(self._vit_ref[-1].numel()))
         self.logger.info(
             f"[ProtoNEO] ViT block cache: blocks {list(self.vit_blocks)}, "
             f"variant={self.vit_variant}, reference from {blob['n_images']} "
-            f"clean images{tag}")
+            f"clean images{tag}" + (", scale transport ON" if self.vit_scale else ""))
         return len(self._deep_sites)
 
     def _vit_block_hook(self, idx):
         def hook(_module, _inputs, out):
-            if self.vit_variant == "pos":
-                stat = out.mean(dim=0)                      # (N, C)
-            else:
-                stat = out.mean(dim=(0, 1))                 # (C,)
+            dims = 0 if self.vit_variant == "pos" else (0, 1)   # (N, C) | (C,)
+            stat = out.mean(dim=dims)
             if self._deep_record is not None:
-                self._deep_record[idx] = (stat.detach(), torch.zeros(1, device=out.device))
+                # The second raw moment is only kept when the scale is
+                # transported; the mean-only path records a placeholder.
+                sq = (out.pow(2).mean(dim=dims).detach() if self.vit_scale
+                      else torch.zeros(1, device=out.device))
+                self._deep_record[idx] = (stat.detach(), sq)
             proto = self._deep_active
             if proto is None or proto.deep_mu is None:
+                return out                                  # cold entry: identity
+            n_b = min(proto.deep_n, self._n_eff) if self.eff_count else proto.deep_n
+            a = min(self.deep_max_weight, n_b / (n_b + self.deep_prior))
+            # VIT_LAMBDA scales the INTERMEDIATE correction only; the final
+            # feature site keeps its own strength, so lambda = 0 is final-only.
+            a = self.vit_lambda * a
+            if self.site_gates and idx < len(self._gate):
+                a = a * self._gate[idx]
+            if a <= 0.0:
                 return out
-            a = min(self.deep_max_weight,
-                    proto.deep_n / (proto.deep_n + self.deep_prior))
-            delta = proto.deep_mu[idx] - self._vit_ref[idx]
+            m_j, sq_j = self._applied_state(proto, idx)
+            delta = m_j - self._vit_ref[idx]
+            if not self.vit_scale:
+                if self.vit_variant == "pos":
+                    delta = delta[:out.shape[1]]
+                return out - a * delta
+            # H2 scale transport: H' = M_ref*a + (1-a)*M_j + exp(-a*phi)*(H - M_j),
+            # phi = log sigma_j - log sigma_ref per position/channel.
+            var_j = torch.clamp(sq_j - m_j.pow(2), min=1e-5)
+            phi = self._log_scale_shift(self._vit_ref_var[idx], var_j, 0.0)
             if self.vit_variant == "pos":
-                delta = delta[:out.shape[1]]
-            return out - a * delta
+                n = out.shape[1]
+                m_j, delta, phi = m_j[:n], delta[:n], phi[:n]
+            return m_j - a * delta + torch.exp(-a * phi) * (out - m_j)
+        return hook
+
+    def _install_final_site(self):
+        """H6: the classifier's INPUT feature as one more cached site.
+
+        The penultimate (CNN) / CLS (ViT) representation is where a rendition
+        shift lives, but it is also the most content-dominated site of all, so
+        it never survives the probe. This makes it an explicit, gated site of
+        the same cache: per-domain running raw moments (E[h], E[h^2]) recorded
+        by the classifier's forward pre-hook, an EMA at the same per-sample
+        rate as every other site, and a correction applied to the FEATURE
+        before the head (not a logit shift):
+
+            h' = h - a_f (m_j - m_ref),     a_f = min(1, w * a),
+            a  = min(A_max, n_j / (n_j + n0))   (the deep blend of the entry)
+
+        with m_ref the mean of the same feature on unlabeled clean SOURCE
+        images (calibrate_final_site.py), or 0 for the NEO-style re-centering
+        (FINAL_SITE_REF zero). With FINAL_SITE_SCALE the per-dimension scale
+        is transported too:  h' = (1-a_f) h + a_f [(h - m_j) s_ref/s_j + m_ref].
+        A cold entry has a = 0 and is the identity, exactly like the other
+        sites; the statistics are recorded under the upstream corrections.
+        """
+        path = self.final_site_file or os.path.join(
+            self.cfg.CKPT_DIR, "ln_stats", f"final_{self._backbone_key}.pt")
+        if self.final_ref_mode == "zero":
+            d = self.feat_dim or self.classifier_layer.in_features
+            ref_mu, ref_sq = torch.zeros(d, device="cuda"), torch.ones(d, device="cuda")
+            n_img = 0
+        else:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(
+                    f"FINAL_SITE needs clean reference moments at {path}; "
+                    "run calibrate_final_site.py --backbone <wrn|resnext|vit>")
+            blob = torch.load(path, map_location="cuda")
+            ref_mu, ref_sq = blob["mu"].cuda().float(), blob["sq"].cuda().float()
+            n_img = blob.get("n_images", 0)
+        self._final_ref = (ref_mu, ref_sq)
+        self._final_idx = len(self._deep_sites)
+        self._deep_sites.append(int(ref_mu.numel()))
+        self.classifier_layer.register_forward_pre_hook(self._final_site_hook(self._final_idx))
+        self.logger.info(
+            f"[ProtoNEO] final site: classifier input ({ref_mu.numel()} dims) cached as site "
+            f"{self._final_idx}, ref={self.final_ref_mode} ({n_img} clean images), "
+            f"weight={self.final_weight}, scale={self.final_scale}")
+
+    def _final_site_hook(self, idx):
+        def hook(_module, inputs):
+            h = inputs[0]
+            if self._deep_record is not None:
+                self._deep_record[idx] = (h.mean(dim=0), h.pow(2).mean(dim=0))
+            proto = self._deep_active
+            if proto is None or proto.deep_mu is None:
+                return None
+            n_b = min(proto.deep_n, self._n_eff) if self.eff_count else proto.deep_n
+            a = min(self.deep_max_weight, n_b / (n_b + self.deep_prior))
+            a = min(1.0, self.final_weight * a)
+            if a <= 0.0:
+                return None
+            m_j = proto.deep_mu[idx]
+            m_ref, q_ref = self._final_ref
+            if self.final_scale:
+                v_j = torch.clamp(proto.deep_sq[idx] - m_j.pow(2), min=1e-5)
+                v_ref = torch.clamp(q_ref - m_ref.pow(2), min=1e-5)
+                mapped = (h - m_j) * torch.sqrt(v_ref / v_j) + m_ref
+                h2 = (1 - a) * h + a * mapped
+            else:
+                h2 = h - a * (m_j - m_ref)
+            return (h2,) + tuple(inputs[1:])
         return hook
 
     def _install_deep_ln_sites(self):
@@ -402,9 +570,9 @@ class ProtoNEO(BaseAdapter):
                 ref_mu, ref_sq = self._ln_global_mu[idx], self._ln_global_sq[idx]
             else:
                 return out
-            a = min(self.deep_max_weight,
-                    proto.deep_n / (proto.deep_n + self.deep_prior))
-            mu_j = proto.deep_mu[idx]
+            n_b = min(proto.deep_n, self._n_eff) if self.eff_count else proto.deep_n
+            a = min(self.deep_max_weight, n_b / (n_b + self.deep_prior))
+            mu_j, sq_j = self._applied_state(proto, idx)
             ref_var = torch.clamp(ref_sq - ref_mu.pow(2), min=1e-5)
             # Map domain j onto the reference, then lerp so a cold cache is
             # the identity. LN_MEAN_ONLY skips the variance rescale, which is
@@ -413,11 +581,34 @@ class ProtoNEO(BaseAdapter):
             if self.ln_mean_only:
                 mapped = out - mu_j.view(shape) + ref_mu.view(shape)
             else:
-                var_j = torch.clamp(proto.deep_sq[idx] - mu_j.pow(2), min=1e-5)
+                var_j = torch.clamp(sq_j - mu_j.pow(2), min=1e-5)
                 mapped = (out - mu_j.view(shape)) * torch.sqrt(
                     ref_var / var_j).view(shape) + ref_mu.view(shape)
             return (1 - a) * out + a * mapped
         return hook
+
+    def _applied_state(self, proto, idx):
+        """The (mu, sq) state a site applies for this entry.
+
+        Hierarchical global+local cache (HIER_PRIOR = n_delta > 0): the entry's
+        state is modelled as theta_j = theta_global + delta_j with a zero-mean
+        prior on the residual, so the posterior-mean state is
+
+            theta_hat_j = theta_global + w_j (theta_j - theta_global),
+            w_j = n_own / (n_own + n_delta),
+
+        where n_own counts the samples the entry itself has folded in (NOT a
+        count inherited at spawn). A young entry therefore behaves like the
+        stream-wide estimator and a mature one recovers its own residual.
+        Both raw moments are shrunk the same way. With n_delta = 0 the entry's
+        own state is returned untouched (the original method).
+        """
+        mu_j, sq_j = proto.deep_mu[idx], proto.deep_sq[idx]
+        if self.hier_prior <= 0.0 or self._global_mu is None:
+            return mu_j, sq_j
+        w = proto.deep_own / (proto.deep_own + self.hier_prior)
+        g_mu, g_sq = self._global_mu[idx], self._global_sq[idx]
+        return g_mu + w * (mu_j - g_mu), g_sq + w * (sq_j - g_sq)
 
     def _blend_var(self, src_var, d_var, a):
         """Mix the cached variance with the source variance.
@@ -441,6 +632,37 @@ class ProtoNEO(BaseAdapter):
             return src_var
         raise ValueError(f"unknown DEEP_VAR_BLEND: {self.var_blend}")
 
+    def _log_scale_shift(self, src_var, d_var, eps):
+        """phi = log sigma_t - log sigma_s, the log-scale shift coordinate.
+
+        eps sits inside both logs so that at a = 1 the transport reproduces
+        the target-statistic normalization 1/sqrt(v_t + eps) exactly. PHI_MAX
+        > 0 clamps the coordinate, bounding the per-channel rescale to
+        exp(+-a*PHI_MAX).
+        """
+        phi = 0.5 * (torch.log(d_var + eps) - torch.log(src_var + eps))
+        if self.phi_max > 0:
+            phi = phi.clamp(-self.phi_max, self.phi_max)
+        return phi
+
+    def _affine_moments(self, src_mean, src_var, d_mu, d_var, a, eps):
+        """Effective BN moments of the affine transport (TRANSPORT = affine).
+
+        The transport z' = m_t - a*(m_t - m_s) + exp(-a*phi)*(z - m_t) followed
+        by the SOURCE normalization (z' - m_s)/sqrt(v_s + eps) is, per channel,
+        the normalization (z - mu_eff)/sqrt(var_eff + eps) with
+            sigma_eff = sqrt(v_s + eps) * exp(a*phi)         (log-linear in a)
+            mu_eff    = m_t - (1 - a)*(m_t - m_s)*exp(a*phi),
+        so it costs nothing beyond today's per-channel arithmetic. a = 0 is
+        returned as the untouched source moments (bit-exact identity).
+        """
+        if a == 0:
+            return src_mean, src_var
+        g = torch.exp(a * self._log_scale_shift(src_var, d_var, eps))
+        mu_eff = d_mu - (1 - a) * (d_mu - src_mean) * g
+        var_eff = (src_var + eps) * g.pow(2) - eps
+        return mu_eff, var_eff
+
     def _deep_forward(self, bn, idx):
         def forward(x):
             dims = [0] + list(range(2, x.dim()))
@@ -453,12 +675,18 @@ class ProtoNEO(BaseAdapter):
                 # without it the blend keeps drifting toward 1 as the stream
                 # lengthens, so the effective correction depends on stream
                 # length rather than on the domain.
-                a = min(self.deep_max_weight,
-                        proto.deep_n / (proto.deep_n + self.deep_prior))
-                d_mu = proto.deep_mu[idx]
-                d_var = torch.clamp(proto.deep_sq[idx] - d_mu.pow(2), min=1e-5)
-                mean = (1 - a) * bn.src_mean + a * d_mu
-                var = self._blend_var(bn.src_var, d_var, a)
+                n_b = min(proto.deep_n, self._n_eff) if self.eff_count else proto.deep_n
+                a = min(self.deep_max_weight, n_b / (n_b + self.deep_prior))
+                if self.site_gates and idx < len(self._gate):
+                    a = a * self._gate[idx]
+                d_mu, d_sq = self._applied_state(proto, idx)
+                d_var = torch.clamp(d_sq - d_mu.pow(2), min=1e-5)
+                if self.transport == "affine":
+                    mean, var = self._affine_moments(
+                        bn.src_mean, bn.src_var, d_mu, d_var, a, bn.eps)
+                else:
+                    mean = (1 - a) * bn.src_mean + a * d_mu
+                    var = self._blend_var(bn.src_var, d_var, a)
             if self._deep_record is not None:
                 # First and second RAW moments. Averaging per-batch variances
                 # would converge to the mean WITHIN-batch spread, which at
@@ -544,6 +772,7 @@ class ProtoNEO(BaseAdapter):
             for i, (m, q) in enumerate(observed):
                 self._global_mu[i] = (1 - g) * self._global_mu[i] + g * m
                 self._global_sq[i] = (1 - g) * self._global_sq[i] + g * q
+        proto.deep_own += batch
         if proto.deep_mu is None:
             w = self.spawn_inherit
             if w > 0.0 and self._global_mu is not None:
@@ -620,6 +849,35 @@ class ProtoNEO(BaseAdapter):
     # ------------------------------------------------------------------ #
     # prototype memory                                                   #
     # ------------------------------------------------------------------ #
+
+    def _source_moments(self):
+        """Per-site raw moments of the SOURCE initialisation (reset arm)."""
+        if self._src_moments is not None:
+            return self._src_moments
+        out = []
+        if self._vit_mode:
+            for ref in self._vit_ref:
+                out.append((ref.clone(), ref.pow(2).clone()))
+        elif self._deep_mods:
+            for bn in self._deep_mods:
+                out.append((bn.src_mean.clone(),
+                            (bn.src_var + bn.src_mean.pow(2)).clone()))
+        else:
+            return None
+        if self.final_site and self._final_ref is not None:
+            out.append((self._final_ref[0].clone(), self._final_ref[1].clone()))
+        self._src_moments = out
+        return out
+
+    def log_entry_counts(self):
+        """Per-entry observation counts -- what the blend schedule actually reads."""
+        rows = [(i, int(p.deep_n), round(min(self.deep_max_weight,
+                (min(p.deep_n, self._n_eff) if self.eff_count else p.deep_n)
+                / ((min(p.deep_n, self._n_eff) if self.eff_count else p.deep_n)
+                   + self.deep_prior)), 3))
+                for i, p in enumerate(self.prototypes)]
+        self.logger.info("[ProtoNEO] entry counts (idx, n, final a): " + str(rows))
+        return rows
 
     def _spawn(self, query, dist=float("nan")):
         if len(self.prototypes) >= self.max_prototypes:
@@ -861,13 +1119,23 @@ class ProtoNEO(BaseAdapter):
                 proto = self._oracle_retrieve(query)
             else:
                 proto = self._retrieve(query, z_batch)
+        prev_entry = self.last_entry
         self.last_entry = -1 if proto is None else next(
             i for i, p in enumerate(self.prototypes) if p is proto)
+        if (self.reset_on_revisit and proto is not None
+                and proto.deep_mu is not None and self.last_entry != prev_entry):
+            # Recurrence control: this entry is being returned to after a gap.
+            # Drop what it remembers, keep what drives its strength, so the two
+            # arms differ only in the retained statistics.
+            src = self._source_moments()
+            if src is not None:
+                proto.deep_mu = [m.clone() for m, _q in src]
+                proto.deep_sq = [q.clone() for _m, q in src]
 
         # Site statistics need enough samples per step to be estimable; below
         # that the deep correction is skipped entirely and the method falls
         # back to the last-layer correction, which is well behaved at B=1.
-        deep_ok = self.deep and batch_data.size(0) >= self.deep_min_batch
+        deep_ok = (self.deep or self.final_site) and batch_data.size(0) >= self.deep_min_batch
         deep_scope = proto if deep_ok else None
         if deep_ok and self.mode != "proto" and warm and not blocked:
             if self._global_proto is None:

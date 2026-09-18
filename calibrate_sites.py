@@ -53,7 +53,9 @@ def clean_imagenet(n, size, mean, std, root=None):
         for f in files:
             if f.lower().endswith((".jpeg", ".jpg", ".png")):
                 paths.append(os.path.join(dirpath, f))
-    random.Random(0).shuffle(paths)
+    random.Random(int(os.environ.get("CLEAN_DRAW_SEED", "0"))).shuffle(paths)
+    off = int(os.environ.get("CLEAN_DRAW_OFFSET", "0"))
+    paths = paths[off:]
     tf = T.Compose([T.Resize((size, size), interpolation=T.InterpolationMode.BICUBIC),
                     T.ToTensor(), T.Normalize(mean, std)])
     return torch.stack([tf(Image.open(p).convert("RGB")) for p in paths[:n]])
@@ -64,7 +66,28 @@ def clean_imagenet(n, size, mean, std, root=None):
 # shifts favour late blocks only. A probe using just one family predicts the
 # wrong site set for the other.
 SHIFT_FAMILY = {"unoise": "pixel", "boxblur": "pixel",
-                "posterize": "style", "graysketch": "style"}
+                "posterize": "style", "graysketch": "style",
+                # Rendition-like: outline, abstraction, texture removal. The two
+                # original "style" transforms are photometric (quantisation and a
+                # grayscale unsharp mask), so nothing in the probe resembled the
+                # renditions of ImageNet-R until these were added.
+                "xdog": "rendition", "cartoon": "rendition", "silhouette": "rendition"}
+
+
+def _gauss_kernel(sigma, device, dtype):
+    r = max(1, int(3 * sigma))
+    t = torch.arange(-r, r + 1, device=device, dtype=dtype)
+    k = torch.exp(-(t ** 2) / (2 * sigma ** 2)); k = k / k.sum()
+    return k
+
+
+def _blur(x, k):
+    r = (k.numel() - 1) // 2
+    c = x.shape[1]
+    kx = k.view(1, 1, 1, -1).expand(c, 1, 1, -1)
+    ky = k.view(1, 1, -1, 1).expand(c, 1, -1, 1)
+    x = F.conv2d(F.pad(x, (r, r, 0, 0), mode="reflect"), kx, groups=c)
+    return F.conv2d(F.pad(x, (0, 0, r, r), mode="reflect"), ky, groups=c)
 
 
 def synth_shift(x, kind, gen):
@@ -77,6 +100,25 @@ def synth_shift(x, kind, gen):
     if kind == "posterize":       # cartoon-like: collapse tonal detail
         s = float(x.std()) * 0.75
         return torch.round(x / s) * s
+    if kind == "xdog":            # line drawing: thresholded difference of Gaussians
+        g = x.mean(dim=1, keepdim=True)
+        k1 = _gauss_kernel(1.0, x.device, x.dtype)
+        k2 = _gauss_kernel(1.6, x.device, x.dtype)
+        b1, b2 = _blur(g, k1), _blur(g, k2)
+        d = b1 - 0.985 * b2
+        edge = torch.tanh(40.0 * (d - 0.004)).clamp(-1, 1)
+        out = (1.0 - (edge > 0).to(x.dtype)) * 2.0 - 1.0    # dark lines on light ground
+        return out.expand_as(x).contiguous().clamp_(-5, 5)
+    if kind == "cartoon":         # abstraction: smooth texture away, quantise luminance
+        k = _gauss_kernel(2.0, x.device, x.dtype)
+        sm = _blur(x, k)
+        lo, hi = sm.amin(dim=(2, 3), keepdim=True), sm.amax(dim=(2, 3), keepdim=True)
+        q = torch.round((sm - lo) / (hi - lo + 1e-6) * 3.0) / 3.0
+        return (q * (hi - lo) + lo).clamp_(-5, 5)
+    if kind == "silhouette":      # extreme abstraction: two-tone by luminance threshold
+        g = x.mean(dim=1, keepdim=True)
+        t = g.mean(dim=(2, 3), keepdim=True)
+        return ((g > t).to(x.dtype) * 2.0 - 1.0).expand_as(x).contiguous().clamp_(-5, 5)
     if kind == "graysketch":      # sketch-like: drop colour, emphasise edges
         g = x.mean(dim=1, keepdim=True).expand_as(x).contiguous()
         k = torch.ones(x.shape[1], 1, 3, 3) / 9.0
@@ -139,6 +181,16 @@ def main():
                          "penalised in proportion to how badly a label blob "
                          "would contaminate their running mean.")
     ap.add_argument("--contam-reps", type=int, default=4)
+    ap.add_argument("--out", default="", help="artifact path; refuses to clobber an existing file")
+    ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--draws", type=int, default=1,
+                    help="Independent draws of the clean calibration set. The per-site "
+                         "scores are AVERAGED over draws before selection. One draw of "
+                         "1024 ImageNet images selects a different ViT block set every "
+                         "time ([], {7}, {3,4,5,7}); averaging is what makes the rule a "
+                         "rule rather than a sample.")
+    ap.add_argument("--select-margin", type=float, default=0.0,
+                    help="keep a site only if its averaged net score exceeds this margin")
     ap.add_argument("--match-size", type=int, default=0,
                     help="shiftmag only: keep this many sites (0 = read the "
                          "agreement probe's count from the saved file)")
@@ -152,7 +204,7 @@ def main():
                       else ("Hendrycks2020AugMix_ResNeXt", "cifar100"))
         model = load_model(arch, "/home/rahim/exp/Hybrid_TTA/ckpt", dset,
                            ThreatModel.corruptions).cuda().eval()
-        x = clean_cifar(args.n, dset)
+        x = clean_cifar(args.n * args.draws, dset)
     else:
         import timm
         arch = {"vit": "vit_base_patch16_224.augreg2_in21k_ft_in1k",
@@ -161,7 +213,8 @@ def main():
                 "swin": "swin_tiny_patch4_window7_224.ms_in1k"}[args.backbone]
         model = timm.create_model(arch, pretrained=True).cuda().eval()
         dcfg = timm.data.resolve_data_config({}, model=model)
-        x = clean_imagenet(args.n, dcfg["input_size"][1], dcfg["mean"], dcfg["std"])
+        x = clean_imagenet(args.n * args.draws, dcfg["input_size"][1],
+                           dcfg["mean"], dcfg["std"])
 
     sites = candidate_sites(model)
 
@@ -224,24 +277,40 @@ def main():
         print(f"saved {out}")
         return
 
-    print(f"{args.backbone}: {len(sites)} sites, {len(x)} paired images")
+    x_pool = x
+    draws = [x_pool[d * args.n:(d + 1) * args.n] for d in range(args.draws)]
+    print(f"{args.backbone}: {len(sites)} sites, {args.draws} draw(s) x {args.n} paired images")
     results = {name: [] for name, _m, _k in sites}
+    per_draw_all = {}
     shifts_run = []
-    for shift in ("unoise", "boxblur", "posterize", "graysketch"):
+    for shift in tuple(SHIFT_FAMILY):
         gen = torch.Generator().manual_seed(7)
-        xs = synth_shift(x, shift, gen)
         shifts_run.append(shift)
-        pred_clean, clean_stats = preds_and_stats(x, collect=True)
-        pred_shift, shift_stats = preds_and_stats(xs, collect=True)
-        agree0 = float((pred_shift == pred_clean).float().mean())
-        print(f"\n[{shift}] baseline agreement with clean predictions: {agree0:.3f}")
-        print(f"{'site':<22} {'gain':>8}")
-        for i, (name, _m, kind) in enumerate(sites):
-            delta = (shift_stats[i] - clean_stats[i]).cuda()
-            pred_corr, _ = preds_and_stats(xs, correction=(i, delta))
-            gain = float((pred_corr == pred_clean).float().mean()) - agree0
-            results[name].append(gain)
-            print(f"{name:<22} {gain:>+8.4f}")
+        # Average the paired-agreement gain over independent draws of the
+        # clean set. A single draw of 1024 images is not enough to decide a
+        # site on a 1000-class model: three draws picked [], {block7} and
+        # {block3,4,5,7} on the same backbone.
+        per_draw = {name: [] for name, _m, _k in sites}
+        for x in draws:
+            xs = synth_shift(x, shift, gen)
+            pred_clean, clean_stats = preds_and_stats(x, collect=True)
+            pred_shift, shift_stats = preds_and_stats(xs, collect=True)
+            agree0 = float((pred_shift == pred_clean).float().mean())
+            for i, (name, _m, kind) in enumerate(sites):
+                delta = (shift_stats[i] - clean_stats[i]).cuda()
+                pred_corr, _ = preds_and_stats(xs, correction=(i, delta))
+                per_draw[name].append(
+                    float((pred_corr == pred_clean).float().mean()) - agree0)
+        print(f"\n[{shift}] gain averaged over {args.draws} draw(s)")
+        print(f"{'site':<22} {'gain':>8} {'sd':>8}")
+        for name, _m, _k in sites:
+            v = per_draw[name]
+            mean = sum(v) / len(v)
+            sd = (sum((z - mean) ** 2 for z in v) / len(v)) ** 0.5 if len(v) > 1 else 0.0
+            results[name].append(mean)
+            per_draw_all.setdefault(name, []).append(v)
+            print(f"{name:<22} {mean:>+8.4f} {sd:>8.4f}")
+        x = draws[0]
 
     # ---- content-contamination control --------------------------------- #
     # In deployment the domain delta is UNPAIRED: the domain's content mix
@@ -250,8 +319,9 @@ def main():
     # predictions -- label-free). This delta contains zero real shift, only
     # content difference; applying it is pure harm, and the harm per site
     # measures how contaminated that site's deployed estimate will be.
-    pred_all, _ = preds_and_stats(x)
     content = {name: 0.0 for name, _m, _k in sites}
+    x = torch.cat(draws)          # the content control uses the whole pool
+    pred_all, _ = preds_and_stats(x)
     if args.contam_frac <= 0:
         splits = [(pred_all % 2 == 0)]
         print("\n[content control] class-disjoint clean split")
@@ -286,7 +356,7 @@ def main():
         print(f"{name:<22} {content[name]:>+8.4f}")
 
     order = [k for k in SHIFT_FAMILY if k in shifts_run]
-    fams = ["pixel", "style"]
+    fams = sorted(set(SHIFT_FAMILY.values()))
     sel = {f: [] for f in fams}
     sel["all"] = []
     print("\nnet score = mean shift gain + content harm; selected where net > 0")
@@ -296,18 +366,40 @@ def main():
         for f in fams:
             g = [gains[i] for i, k in enumerate(order) if SHIFT_FAMILY[k] == f]
             per[f] = (sum(g) / len(g) if g else 0.0) + content[name]
-            if per[f] > 0:
+            if per[f] > args.select_margin:
                 sel[f].append(name)
         allnet = sum(per[f] for f in fams) / len(fams)
-        if allnet > 0:
+        if allnet > args.select_margin:
             sel["all"].append(name)
         tag = ",".join(f for f in fams if name in sel[f])
         print(f"{name:<22} " + " ".join(f"{per[f]:>+9.4f}" for f in fams)
               + f"{allnet:>+9.4f}   {tag}")
+    # Soft support: the fraction of independent draws in which this site's net
+    # score is positive. A site every draw agrees on gets weight 1; a site two of
+    # four draws agree on gets 0.5. The threshold is unchanged; what changes is
+    # that a marginal site is applied weakly rather than all-or-nothing.
+    support = {}
+    for name in results:
+        pd = per_draw_all.get(name)
+        if not pd:
+            support[name] = 1.0 if name in sel["all"] else 0.0
+            continue
+        votes = [1.0 if (sum(pd[t][d] for t in range(len(pd))) / len(pd)
+                         + content[name]) > args.select_margin else 0.0
+                 for d in range(len(pd[0]))]
+        support[name] = sum(votes) / len(votes)
+    print("\n[soft support] fraction of draws selecting each site")
+    for name in sorted(support, key=lambda k: -support[k]):
+        if support[name] > 0:
+            print(f"  {name:<26} {support[name]:.2f}")
     suffix = "_blob" if args.contam_frac > 0 else ""
-    out = os.path.join("ckpt", "ln_stats", f"sites_{args.backbone}{suffix}.pt")
+    out = args.out or os.path.join("ckpt", "ln_stats", f"sites_{args.backbone}{suffix}.pt")
+    if os.path.exists(out) and not args.overwrite:
+        raise SystemExit(
+            f"{out} exists. Calibration artifacts are immutable: pass --out <new path> "
+            f"or --overwrite if you really mean to replace it.")
     torch.save({"backbone": args.backbone, "gains": results, "shifts": order,
-                "content_harm": content, "selected": sel["all"],
+                "content_harm": content, "selected": sel["all"], "support": support,
                 "selected_by_family": {f: sel[f] for f in fams}}, out)
     for f in fams + ["all"]:
         print(f"  {f:<6}: {sel[f]}")
@@ -366,7 +458,7 @@ def main():
     if winner == "full":
         print("  -> criterion says KEEP ALL SITES for this backbone")
     torch.save({"backbone": args.backbone, "gains": results, "shifts": order,
-                "content_harm": content, "selected": sel["all"],
+                "content_harm": content, "selected": sel["all"], "support": support,
                 "selected_by_family": {f: sel[f] for f in fams},
                 "set_scores": set_scores, "set_winner": winner,
                 "selected_set": cands[winner]}, out)

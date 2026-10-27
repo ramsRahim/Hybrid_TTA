@@ -36,10 +36,12 @@ def clean_cifar_train(n, which):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backbone", choices=["wrn", "resnext", "vit", "resnet50"], required=True)
+    ap.add_argument("--backbone", choices=["wrn", "resnext", "vit", "deit", "resnet50"], required=True)
     ap.add_argument("--n", type=int, default=0, help="images (0 = 10000 CIFAR / 5000 ImageNet)")
     ap.add_argument("--ckpt", default="ckpt")
     ap.add_argument("--batch", type=int, default=128)
+    ap.add_argument("--arch", default="", help="any timm ImageNet classifier (overrides --backbone's arch map)")
+    ap.add_argument("--out", default="")
     args = ap.parse_args()
     torch.set_grad_enabled(False)
 
@@ -53,8 +55,9 @@ def main():
         source = f"{dset} train split"
     else:
         import timm
-        arch = {"vit": "vit_base_patch16_224.augreg2_in21k_ft_in1k",
-                "resnet50": "resnet50.a1_in1k"}[args.backbone]
+        arch = args.arch or {"vit": "vit_base_patch16_224.augreg2_in21k_ft_in1k",
+                             "deit": "deit_base_patch16_224.fb_in1k",
+                             "resnet50": "resnet50.a1_in1k"}[args.backbone]
         model = timm.create_model(arch, pretrained=True).cuda().eval()
         dcfg = timm.data.resolve_data_config({}, model=model)
         x = clean_imagenet(args.n or 5000, dcfg["input_size"][1], dcfg["mean"], dcfg["std"])
@@ -81,7 +84,7 @@ def main():
     mu = (acc["sum"] / acc["n"]).float().cpu()
     sq = (acc["sq"] / acc["n"]).float().cpu()
     var = (sq - mu.pow(2)).clamp_min(0)
-    out = os.path.join(args.ckpt, "ln_stats", f"final_{args.backbone}.pt")
+    out = args.out or os.path.join(args.ckpt, "ln_stats", f"final_{args.backbone}.pt")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     torch.save({"backbone": args.backbone, "arch": arch, "n_images": acc["n"], "source": source,
                 "mu": mu, "sq": sq}, out)

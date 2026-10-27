@@ -29,6 +29,9 @@ _C.CORRUPTION.TYPE = ['gaussian_noise', 'shot_noise', 'impulse_noise',
                       'elastic_transform', 'pixelate', 'jpeg_compression']
 _C.CORRUPTION.SEVERITY = [5, 4, 3, 2, 1]
 _C.CORRUPTION.NUM_EX = 10000
+_C.CORRUPTION.FRESH_VISITS = False  # a domain listed k times uses k DISJOINT image slices, one per visit
+_C.CORRUPTION.MIXED_SEVERITY = False  # each image at one severity in 1..5 (fixed per-image draw); needs all severities on disk
+_C.CORRUPTION.MANIFEST = ""  # dataset "manifest": ordered stream file (CCC prefix)
 _C.CORRUPTION.NUM_CLASS = -1
 
 # ----------------------------- Input options -------------------------- #
@@ -46,6 +49,9 @@ _C.LOADER = CN()
 _C.LOADER.SAMPLER = CN()
 _C.LOADER.SAMPLER.TYPE = "sequence"
 _C.LOADER.SAMPLER.GAMMA = 0.1
+_C.LOADER.SAMPLER.EP_CLASSES = 100   # "episodes": classes per episode
+_C.LOADER.SAMPLER.EP_LEN = 5120       # "episodes": images per episode (multiple of the batch size)
+_C.LOADER.SAMPLER.EP_TOTAL = 204800   # "episodes": stream length (multiple of EP_LEN)
 _C.LOADER.SAMPLER.SLOTS = 0  # 0 = legacy rule (num_class, capped at 100). Set explicitly on
 #                              large label spaces: the slot count, not gamma, is what fixes how
 #                              correlated the stream actually is (see ttasampler.py).
@@ -160,6 +166,11 @@ _C.ADAPTER.PROTONEO.SITE_GATES = ""  # "" hard H_l | "soft" v_l | "restricted" H
 #   with gates on, a site is installed whenever that fraction is non-zero and its correction is scaled by
 #   it, so a site all draws agree on acts at full strength and a marginal one acts weakly. This targets
 #   the probe's sensitivity to the calibration draw, which is the largest remaining source of variance.
+_C.ADAPTER.PROTONEO.ESTIMATOR = "history"  # mechanism ablation: "history" = cached running moments (the method);
+#   "batch" = the CURRENT batch's own moments at the same sites (BN-adapt-style estimation), same correction rule
+_C.ADAPTER.PROTONEO.FIXED_STRENGTH = -1.0  # mechanism ablation: >= 0 replaces the count-based blend with this
+#   constant strength at every site (after the common warm-up), so estimators are compared at matched strength
+_C.ADAPTER.PROTONEO.VIT_STAT = "pos"  # pos (method) | pooled+cls | pooled: reduction axes of ViT block statistics
 _C.ADAPTER.PROTONEO.SITE_RULE = "probe"  # "probe": the blob-control pooled-family probe file for this backbone
 #                                     (sites_<backbone>_blob.pt) -- the final method's rule; "last_third": the
 #                                     last third of candidate sites (BN sites on CNNs, blocks on ViT)
@@ -168,6 +179,7 @@ _C.ADAPTER.PROTONEO.SITE_FAMILY = "all"  # which probe family's site set to use 
 #                                          They disagree on ViT -- corruption needs early+mid blocks, rendition
 #                                          only late ones -- so the family must match the shift being faced.
 _C.ADAPTER.PROTONEO.VIT_BLOCKS = [8, 9, 10, 11]  # late-block cache sites (oracle: early blocks harmful)
+_C.ADAPTER.PROTONEO.VIT_REF_FILE = ""  # block reference file override ("" = ckpt/ln_stats/<ARCH>_blocks.pt)
 _C.ADAPTER.PROTONEO.VIT_VARIANT = "pos"  # pos (per-position mean) | raw (per-channel)
 _C.ADAPTER.PROTONEO.VIT_REF_DEGRADE = 0  # match reference preprocessing (64 for upsampled benchmarks)
 _C.ADAPTER.PROTONEO.DEEP_MIN_BATCH = 1  # deep correction is batch-size invariant, so always on
@@ -176,6 +188,7 @@ _C.ADAPTER.PROTONEO.ROUTE = "l2"  # l2 | maha (per-domain diagonal covariance)
 _C.ADAPTER.PROTONEO.KEY_VAR_PRIOR = 32.0  # shrink prototype covariance toward the unit prior
 _C.ADAPTER.PROTONEO.TAU_MAHA = 3.0  # spawn threshold for maha routing (E[d]=1 in-domain)
 _C.ADAPTER.PROTONEO.LAME_KNN = 0  # >0 composes within-batch label propagation on top
+_C.ADAPTER.PROTONEO.LAME_POST = False  # apply LAME (NEO-repository algorithm) to the corrected classifier input
 _C.ADAPTER.PROTONEO.SIGNATURE = "wavelet"  # wavelet | chanstat (channel mean/var descriptor)
 _C.ADAPTER.PROTONEO.SIG_MOMENTUM = 0.05  # signature standardization stats EMA
 _C.ADAPTER.PROTONEO.TAU_MODE = "fixed"  # fixed: use TAU_NEW | auto: calibrate label-free from the

@@ -32,8 +32,10 @@ def image_paths(root, n):
         for f in files:
             if f.lower().endswith((".jpeg", ".jpg", ".png")):
                 paths.append(os.path.join(dirpath, f))
-    random.Random(0).shuffle(paths)
-    return paths[:n]
+    # same draw rule as calibrate_sites.clean_imagenet: seeded shuffle, optional offset (disjoint draws)
+    random.Random(int(os.environ.get("CLEAN_DRAW_SEED", "0"))).shuffle(paths)
+    off = int(os.environ.get("CLEAN_DRAW_OFFSET", "0"))
+    return paths[off:off + n]
 
 
 def main():
@@ -53,7 +55,8 @@ def main():
     import timm
     torch.set_grad_enabled(False)
     model = timm.create_model(args.arch, pretrained=True).cuda().eval()
-    assert hasattr(model, "blocks"), f"{args.arch} has no .blocks"
+    from core.adapter.protoneo import _transformer_blocks
+    assert _transformer_blocks(model) is not None, f"{args.arch} has no transformer blocks"
     dcfg = timm.data.resolve_data_config({}, model=model)
     steps = []
     if args.degrade:
@@ -64,7 +67,7 @@ def main():
               T.ToTensor(), T.Normalize(dcfg["mean"], dcfg["std"])]
     tf = T.Compose(steps)
 
-    blocks = list(model.blocks)
+    blocks = _transformer_blocks(model)
     pos = [None] * len(blocks)
     raw = [None] * len(blocks)
     pos_sq = [None] * len(blocks)     # E[x^2], same reduction as pos / raw
@@ -74,8 +77,9 @@ def main():
     def mk(i):
         def hook(_m, _inp, out):
             B = out.shape[0]
-            p, r = out.mean(dim=0), out.mean(dim=(0, 1))
-            p2, r2 = out.pow(2).mean(dim=0), out.pow(2).mean(dim=(0, 1))
+            red = tuple(range(out.dim() - 1))          # all but channels (tokens or H, W)
+            p, r = out.mean(dim=0), out.mean(dim=red)
+            p2, r2 = out.pow(2).mean(dim=0), out.pow(2).mean(dim=red)
             w = B / (seen[i] + B)
             pos[i] = p if pos[i] is None else pos[i] + (p - pos[i]) * w
             raw[i] = r if raw[i] is None else raw[i] + (r - raw[i]) * w

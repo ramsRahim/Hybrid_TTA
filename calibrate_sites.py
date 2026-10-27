@@ -35,10 +35,12 @@ import torchvision.transforms as T
 from PIL import Image
 
 
-def clean_cifar(n, which="cifar10"):
+def clean_cifar(n, which="cifar10", split="test"):
+    # split="test" reproduces the original artifacts, but CIFAR-C streams are corrupted copies of the
+    # TEST split, so "train" is the leak-free choice (no clean counterpart of a stream image is probed).
     import torchvision
     cls = torchvision.datasets.CIFAR10 if which == "cifar10" else torchvision.datasets.CIFAR100
-    ds = cls("/home/rahim/exp/Data", train=False,
+    ds = cls("/home/rahim/exp/Data", train=(split == "train"),
              download=False, transform=T.ToTensor())
     idx = list(range(0, len(ds), max(1, len(ds) // n)))[:n]
     return torch.stack([ds[i][0] for i in idx])
@@ -159,7 +161,7 @@ def apply_delta(out, delta, kind):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backbone", choices=["wrn", "resnext", "vit", "convnext", "swin", "resnet50"], required=True)
+    ap.add_argument("--backbone", choices=["wrn", "resnext", "vit", "deit", "convnext", "swin", "resnet50"], required=True)
     ap.add_argument("--n", type=int, default=768)
     ap.add_argument("--criterion", default="agreement",
                     choices=["agreement", "shiftmag"],
@@ -181,6 +183,8 @@ def main():
                          "penalised in proportion to how badly a label blob "
                          "would contaminate their running mean.")
     ap.add_argument("--contam-reps", type=int, default=4)
+    ap.add_argument("--cifar-split", choices=["test", "train"], default="test",
+                    help="CIFAR probe images; 'train' avoids probing clean copies of the CIFAR-C stream images")
     ap.add_argument("--out", default="", help="artifact path; refuses to clobber an existing file")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--draws", type=int, default=1,
@@ -204,10 +208,11 @@ def main():
                       else ("Hendrycks2020AugMix_ResNeXt", "cifar100"))
         model = load_model(arch, "/home/rahim/exp/Hybrid_TTA/ckpt", dset,
                            ThreatModel.corruptions).cuda().eval()
-        x = clean_cifar(args.n * args.draws, dset)
+        x = clean_cifar(args.n * args.draws, dset, args.cifar_split)
     else:
         import timm
         arch = {"vit": "vit_base_patch16_224.augreg2_in21k_ft_in1k",
+                "deit": "deit_base_patch16_224.fb_in1k",
                 "convnext": "convnext_tiny.fb_in1k",
                 "resnet50": "resnet50.a1_in1k",
                 "swin": "swin_tiny_patch4_window7_224.ms_in1k"}[args.backbone]

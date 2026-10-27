@@ -1,0 +1,21 @@
+MODEL:
+  ARCH: resnet50.a1_in1k
+INPUT:
+  SIZE: (224, 224)
+  INTERPOLATION: bicubic
+  PIXEL_MEAN: [0.485, 0.456, 0.406]
+  PIXEL_STD: [0.229, 0.224, 0.225]
+  TRANSFORMS: ("normalize",)
+CORRUPTION:
+  DATASET: imagenet_natural
+  NUM_CLASS: 1000
+  NUM_EX: 0
+  SEVERITY:
+    - 5
+  TYPE:
+    - sketch
+    - v2
+    - a
+LOADER:
+  SAMPLER:
+    SLOTS: 10

@@ -1,0 +1,40 @@
+TEST:
+  BATCH_SIZE: 64
+
+OPTIM:
+  METHOD: Adam
+  STEPS: 1
+
+INPUT:
+  SIZE: (32, 32)
+
+# StreamNorm on ViTs, as reported in the paper: one global state (no routing), fixed blocks 4-11 at quarter
+# strength plus the classifier-input feature (w = 8), per-sample EMA 2e-4, blend n/(n + 16384) capped at 0.9.
+# Pair with a ViT dataset config, e.g. -dcfg configs/dataset/imagenet_vit.yaml.
+ADAPTER:
+  NAME: protoneo
+  PROTONEO:
+    MODE: "neo"            # one global state; "proto" is the routed extension
+    DEEP: True
+    SITE_FILE: "ckpt/ln_stats/sites_vit_rend.pt"   # blocks 4-11 of ViT-B/16
+    VIT_LAMBDA: 0.25
+    FINAL_SITE: True
+    FINAL_SITE_WEIGHT: 8.0
+    DEEP_MOMENTUM: 0.0002
+    DEEP_PRIOR: 16384.0
+    DEEP_MAX_WEIGHT: 0.9
+    NUM_PROTOTYPES: 16
+    FEAT_MOMENTUM: 0.0004
+    KEY_MOMENTUM: 0.05
+    SMOOTH_RHO: 0.99
+    TAU_NEW: 1.0
+    WARMUP_SAMPLES: 256
+    COUNT_PRIOR: 128
+    CONF_MARGIN: 0.0
+    SHRINK_PRIOR: -1.0
+    LAMBDA_FIXED: 1.0      # no last-layer re-centering term
+    GAMMA: 0.0
+
+LOADER:
+  SAMPLER:
+    TYPE: "temporal"

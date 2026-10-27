@@ -1,0 +1,33 @@
+MODEL:
+  ARCH: deit_base_patch16_224.fb_in1k
+INPUT:
+  SIZE: (224, 224)
+  INTERPOLATION: bicubic
+  PIXEL_MEAN: [0.485, 0.456, 0.406]
+  PIXEL_STD: [0.229, 0.224, 0.225]
+  TRANSFORMS: ("normalize",)
+CORRUPTION:
+  DATASET: imagenet
+  NUM_CLASS: 1000
+  NUM_EX: 10000
+  SEVERITY:
+    - 5
+  TYPE:
+    - motion_blur
+    - snow
+    - fog
+    - shot_noise
+    - defocus_blur
+    - contrast
+    - zoom_blur
+    - brightness
+    - frost
+    - elastic_transform
+    - glass_blur
+    - gaussian_noise
+    - pixelate
+    - jpeg_compression
+    - impulse_noise
+LOADER:
+  SAMPLER:
+    SLOTS: 10

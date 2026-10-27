@@ -21,11 +21,22 @@ class CorruptionCIFAR(TTADatasetBase):
                 d_name = f"{corruption}_{severity}"
                 d_id = i_s * len(self.corruptions) + i_c
                 self.domain_id_to_name[d_id] = d_name
-                x, y = self.load_image(cfg.CORRUPTION.NUM_EX,
-                                       severity,
-                                       cfg.DATA_DIR,
-                                       False,
-                                       [corruption])
+                if corruption == "clean":
+                    # uncorrupted test images: the no-covariate-shift arm of the factorial
+                    from robustbench.data import load_cifar10, load_cifar100
+                    ld = load_cifar10 if cfg.CORRUPTION.DATASET == "cifar10" else load_cifar100
+                    x, y = ld(cfg.CORRUPTION.NUM_EX, "/home/rahim/exp/Data")  # local raw CIFAR test set
+                else:
+                    x, y = self.load_image(cfg.CORRUPTION.NUM_EX,
+                                           severity,
+                                           cfg.DATA_DIR,
+                                           False,
+                                           [corruption])
+                if cfg.CORRUPTION.FRESH_VISITS:
+                    # the k-th visit to a corruption sees the k-th disjoint slice of its images
+                    occ = self.corruptions.count(corruption)
+                    k = self.corruptions[:i_c].count(corruption)
+                    x, y = x[k::occ], y[k::occ]
                 for i in range(len(y)):
                     data_item = DatumRaw(x[i], y[i].item(), d_id)
                     data_source.append(data_item)

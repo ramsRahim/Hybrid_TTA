@@ -93,6 +93,7 @@ class ProtoNEO(BaseAdapter):
         self.marginal_rho = pcfg.MARGINAL_RHO
         self.signature = pcfg.SIGNATURE
         self.lame_knn = pcfg.LAME_KNN
+        self.lame_post = pcfg.LAME_POST
         self.deep = pcfg.DEEP
         self.deep_prior = pcfg.DEEP_PRIOR
         self.deep_max_weight = pcfg.DEEP_MAX_WEIGHT
@@ -121,6 +122,10 @@ class ProtoNEO(BaseAdapter):
         self.site_family = pcfg.SITE_FAMILY
         self.site_rule = pcfg.SITE_RULE          # "" | "last_third" | "probe"
         self.var_blend = pcfg.DEEP_VAR_BLEND
+        self.estimator = pcfg.ESTIMATOR
+        assert self.estimator in ("history", "batch"), self.estimator
+        self.fixed_strength = float(pcfg.FIXED_STRENGTH)
+        self._shift_log = {}       # per-site applied normalized displacement, for time-course diagnostics
         arch = cfg.MODEL.ARCH.lower()
         self._backbone_key = ("vit" if "vit" in arch else "resnet50" if "resnet50" in arch
                               else "resnext" if "resnext" in arch else "wrn")
@@ -202,6 +207,11 @@ class ProtoNEO(BaseAdapter):
             self.logger.info(f"[ProtoNEO] CALIBRATION {self._site_provenance}")
         self.vit_blocks = list(pcfg.VIT_BLOCKS)
         self.vit_variant = pcfg.VIT_VARIANT
+        # Reduction axes of a ViT block statistic (T8 control). pos = one mean per token position
+        # (the method); pooled+cls = a CLS-token mean plus one mean over patch tokens; pooled = one mean
+        # over all tokens. The source reference is reduced over the SAME axes from the per-position reference.
+        self.vit_stat = pcfg.VIT_STAT
+        assert self.vit_stat in ("pos", "pooled", "pooled+cls"), self.vit_stat
         self.vit_lambda = float(pcfg.VIT_LAMBDA)
         self.eff_count = bool(pcfg.EFF_COUNT)
         self.reset_on_revisit = bool(pcfg.RESET_ON_REVISIT)
@@ -324,7 +334,7 @@ class ProtoNEO(BaseAdapter):
                 f"[ProtoNEO] deep cache over {len(self._deep_sites)} BatchNorm sites "
                 f"({sum(self._deep_sites)} channels total)")
             return len(self._deep_sites)
-        if self.vit_blocks and hasattr(self.model, "blocks"):
+        if self.vit_blocks and _transformer_blocks(self.model) is not None:
             return self._install_vit_block_sites()
         return self._install_deep_ln_sites()
 
@@ -362,14 +372,14 @@ class ProtoNEO(BaseAdapter):
         images (calibrate_vit_blocks.py).
         """
         tag = f"_deg{self.vit_ref_degrade}" if self.vit_ref_degrade else ""
-        path = os.path.join(self.cfg.CKPT_DIR, "ln_stats",
-                            f"{self.cfg.MODEL.ARCH}_blocks{tag}.pt")
+        path = self.cfg.ADAPTER.PROTONEO.VIT_REF_FILE or os.path.join(
+            self.cfg.CKPT_DIR, "ln_stats", f"{self.cfg.MODEL.ARCH}_blocks{tag}.pt")
         if not os.path.isfile(path):
             raise FileNotFoundError(
                 f"ViT block cache needs clean reference stats at {path}; "
                 "run calibrate_vit_blocks.py")
         blob = torch.load(path, map_location="cuda")
-        key = "pos" if self.vit_variant == "pos" else "raw"
+        key = "pos" if (self.vit_variant == "pos" or self.vit_stat != "pos") else "raw"
         sq_blob = None
         if self.vit_scale:
             # The reference SCALE lives in a separate file so the mean-only
@@ -381,12 +391,17 @@ class ProtoNEO(BaseAdapter):
                     f"run calibrate_vit_blocks.py --out {sq_path}")
             sq_blob = torch.load(sq_path, map_location="cuda")
             self._vit_ref_var = []
-        blocks = list(self.model.blocks)
+        blocks = _transformer_blocks(self.model)
         vit_blocks = list(self.vit_blocks)
         if self.site_rule == "last_third":
             nb = len(blocks)
             vit_blocks = list(range(nb - math.ceil(nb / 3), nb))
             self.logger.info(f"[ProtoNEO] site rule last_third: blocks {vit_blocks}")
+        elif self.site_rule == "two_thirds":
+            # fixed depth-fraction rule: the last two-thirds of the blocks (12 -> 4..11, 24 -> 8..23)
+            nb = len(blocks)
+            vit_blocks = list(range(nb - round(2 * nb / 3), nb))
+            self.logger.info(f"[ProtoNEO] site rule two_thirds: blocks {vit_blocks} of {nb}")
         elif self._site_selected is not None:
             vit_blocks = sorted(int(n.replace("block", "")) for n in self._site_selected
                                 if n.startswith("block"))
@@ -396,7 +411,12 @@ class ProtoNEO(BaseAdapter):
         self._deep_sites = []
         self._vit_mode = True
         for site_i, block_i in enumerate(self.vit_blocks):
-            self._vit_ref.append(blob[key][block_i].cuda())
+            ref = blob[key][block_i].cuda()
+            if self.vit_stat == "pooled":
+                ref = ref.mean(dim=0, keepdim=True)                       # (1, C): all tokens
+            elif self.vit_stat == "pooled+cls":
+                ref = torch.stack([ref[0], ref[1:].mean(dim=0)])          # (2, C): CLS, patch mean
+            self._vit_ref.append(ref)
             self._gate.append(self._support.get(f"block{block_i}", 1.0))
             if sq_blob is not None:
                 # variance from the sq file's OWN mean, so it is self-consistent
@@ -413,7 +433,12 @@ class ProtoNEO(BaseAdapter):
     def _vit_block_hook(self, idx):
         def hook(_module, _inputs, out):
             dims = 0 if self.vit_variant == "pos" else (0, 1)   # (N, C) | (C,)
-            stat = out.mean(dim=dims)
+            if self.vit_stat == "pooled":
+                stat = out.mean(dim=(0, 1)).unsqueeze(0)
+            elif self.vit_stat == "pooled+cls":
+                stat = torch.stack([out[:, 0].mean(dim=0), out[:, 1:].mean(dim=(0, 1))])
+            else:
+                stat = out.mean(dim=dims)
             if self._deep_record is not None:
                 # The second raw moment is only kept when the scale is
                 # transported; the mean-only path records a placeholder.
@@ -425,6 +450,8 @@ class ProtoNEO(BaseAdapter):
                 return out                                  # cold entry: identity
             n_b = min(proto.deep_n, self._n_eff) if self.eff_count else proto.deep_n
             a = min(self.deep_max_weight, n_b / (n_b + self.deep_prior))
+            if self.fixed_strength >= 0.0:
+                a = self.fixed_strength
             # VIT_LAMBDA scales the INTERMEDIATE correction only; the final
             # feature site keeps its own strength, so lambda = 0 is final-only.
             a = self.vit_lambda * a
@@ -433,8 +460,17 @@ class ProtoNEO(BaseAdapter):
             if a <= 0.0:
                 return out
             m_j, sq_j = self._applied_state(proto, idx)
+            if self.estimator == "batch":
+                m_j = stat            # the current batch's own per-position mean (mechanism ablation)
             delta = m_j - self._vit_ref[idx]
+            self._shift_log[idx] = float((a * delta).norm() / (self._vit_ref[idx].norm() + 1e-12))
             if not self.vit_scale:
+                if self.vit_stat == "pooled":
+                    return out - a * delta                       # (1, C) broadcasts over tokens
+                if self.vit_stat == "pooled+cls":
+                    full = delta[1].unsqueeze(0).expand(out.shape[1], -1).clone()
+                    full[0] = delta[0]                           # CLS token gets its own displacement
+                    return out - a * full
                 if self.vit_variant == "pos":
                     delta = delta[:out.shape[1]]
                 return out - a * delta
@@ -503,14 +539,20 @@ class ProtoNEO(BaseAdapter):
             n_b = min(proto.deep_n, self._n_eff) if self.eff_count else proto.deep_n
             a = min(self.deep_max_weight, n_b / (n_b + self.deep_prior))
             a = min(1.0, self.final_weight * a)
+            if self.fixed_strength >= 0.0:
+                a = self.fixed_strength
             if a <= 0.0:
                 return None
-            m_j = proto.deep_mu[idx]
+            m_j = h.mean(dim=0) if self.estimator == "batch" else proto.deep_mu[idx]
             m_ref, q_ref = self._final_ref
+            self._shift_log[idx] = float((a * (m_j - m_ref)).norm() / (m_ref.norm() + 1e-12))
             if self.final_scale:
                 v_j = torch.clamp(proto.deep_sq[idx] - m_j.pow(2), min=1e-5)
                 v_ref = torch.clamp(q_ref - m_ref.pow(2), min=1e-5)
-                mapped = (h - m_j) * torch.sqrt(v_ref / v_j) + m_ref
+                ratio = torch.sqrt(v_ref / v_j)
+                if self.phi_max > 0:   # same bound as the block-site transport: |log ratio| <= PHI_MAX
+                    ratio = ratio.clamp(math.exp(-self.phi_max), math.exp(self.phi_max))
+                mapped = (h - m_j) * ratio + m_ref
                 h2 = (1 - a) * h + a * mapped
             else:
                 h2 = h - a * (m_j - m_ref)
@@ -679,8 +721,17 @@ class ProtoNEO(BaseAdapter):
                 a = min(self.deep_max_weight, n_b / (n_b + self.deep_prior))
                 if self.site_gates and idx < len(self._gate):
                     a = a * self._gate[idx]
-                d_mu, d_sq = self._applied_state(proto, idx)
-                d_var = torch.clamp(d_sq - d_mu.pow(2), min=1e-5)
+                if self.fixed_strength >= 0.0:
+                    a = self.fixed_strength
+                if self.estimator == "batch":
+                    d_mu = x.mean(dim=dims)
+                    d_var = torch.clamp(x.pow(2).mean(dim=dims) - d_mu.pow(2), min=1e-5)
+                else:
+                    d_mu, d_sq = self._applied_state(proto, idx)
+                    d_var = torch.clamp(d_sq - d_mu.pow(2), min=1e-5)
+                self._shift_log[idx] = float((a * (d_mu - bn.src_mean)
+                                              / torch.sqrt(bn.src_var + bn.eps)).norm()
+                                             / d_mu.numel() ** 0.5)
                 if self.transport == "affine":
                     mean, var = self._affine_moments(
                         bn.src_mean, bn.src_var, d_mu, d_var, a, bn.eps)
@@ -1161,6 +1212,8 @@ class ProtoNEO(BaseAdapter):
         if not self.last_layer:
             # Deep-only method: the conditioned forward pass IS the output
             # (same numerics as the general path: log of the clamped softmax).
+            if self.lame_post:
+                return torch.log(_neo_lame(torch.softmax(logits_raw, dim=1), h) + 1e-12)
             return torch.log(torch.softmax(logits_raw, dim=1) + 1e-12)
 
         if self.global_class_mean is None:
@@ -1287,6 +1340,8 @@ class ProtoNEO(BaseAdapter):
         # so they can be stacked. Off by default (LAME_KNN = 0).
         if self.lame_knn > 0 and batch_data.size(0) > self.lame_knn:
             fused = self._lame_refine(fused, h)
+        if self.lame_post:
+            fused = _neo_lame(fused, h)
 
         return torch.log(fused + 1e-12)
 
@@ -1314,3 +1369,37 @@ class ProtoNEO(BaseAdapter):
         self.global_class_mean = torch.zeros(self.num_class, self.feat_dim, device=device)
         self.global_class_count = torch.zeros(self.num_class, device=device)
         self.global_update_count = torch.zeros(self.num_class, device=device)
+
+
+@torch.no_grad()
+def _neo_lame(probas, feats, knn=5, bound_lambda=1.0, max_steps=100):
+    """LAME exactly as in the NEO repository's tta_library/lame.py (kNN affinity, k=5, force_symmetry=True),
+    applied to StreamNorm's output probabilities and corrected classifier input."""
+    unary = -torch.log(probas + 1e-10)
+    X = torch.nn.functional.normalize(feats, p=2, dim=-1)
+    N = X.size(0)
+    dist = torch.norm(X.unsqueeze(0) - X.unsqueeze(1), dim=-1, p=2)
+    knn_index = dist.topk(min(knn + 1, N), -1, largest=False).indices[:, 1:]
+    W = torch.zeros(N, N, device=X.device)
+    W.scatter_(dim=-1, index=knn_index, value=1.0)
+    kernel = 0.5 * (W + W.t())
+    old_e = float("inf")
+    Y = (-unary).softmax(-1)
+    for i in range(max_steps):
+        pairwise = bound_lambda * kernel.matmul(Y)
+        Y = (-unary + pairwise).softmax(-1)
+        e = (unary * Y - bound_lambda * pairwise * Y + Y * torch.log(Y.clip(1e-20))).sum().item()
+        if i > 1 and abs(e - old_e) <= 1e-8 * abs(old_e):
+            break
+        old_e = e
+    return Y
+
+
+def _transformer_blocks(model):
+    """Residual blocks in forward order: ViT/DeiT/CLIP `.blocks`, or the flattened stage blocks of a
+    hierarchical model (Swin `.layers[i].blocks`, whose outputs are (B, H, W, C) maps). None otherwise."""
+    if hasattr(model, "blocks"):
+        return list(model.blocks)
+    if hasattr(model, "layers") and all(hasattr(l, "blocks") for l in model.layers):
+        return [b for l in model.layers for b in l.blocks]
+    return None

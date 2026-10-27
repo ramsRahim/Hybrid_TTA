@@ -29,6 +29,7 @@ def testTimeAdaptation(cfg):
 
     tbar = tqdm(loader)
     route_trace = []  # (domain, cache entry) per batch, for routing diagnostics
+    batch_trace = []  # (domain, n, correct, mean applied relative displacement over sites) per batch
     for batch_id, data_package in enumerate(tbar):
         data, label, domain = data_package["image"], data_package['label'], data_package['domain']
         if len(label) == 1 and cfg.TEST.BATCH_SIZE > 1:
@@ -44,6 +45,11 @@ def testTimeAdaptation(cfg):
             route_trace.append((dom, int(tta_model.last_entry)))
         predict = torch.argmax(output, dim=1)
         accurate = (predict == label)
+        if hasattr(tta_model, '_shift_log'):
+            sl = tta_model._shift_log
+            batch_trace.append((dom, int(label.numel()), int(accurate.sum()),
+                                float(sum(sl.values()) / len(sl)) if sl else 0.0))
+            tta_model._shift_log = {}
         processor.process(accurate, domain)
         if batch_id % 10 == 0:
             if hasattr(tta_model, "mem"):
@@ -54,6 +60,10 @@ def testTimeAdaptation(cfg):
     processor.calculate()
     if hasattr(tta_model, 'log_entry_counts'):
         tta_model.log_entry_counts()
+    if batch_trace:
+        import json
+        with open(os.path.join(cfg.OUTPUT_DIR, 'batch_trace.json'), 'w') as f:
+            json.dump(batch_trace, f)
     if route_trace:
         import json
         with open(os.path.join(cfg.OUTPUT_DIR, 'routing.json'), 'w') as f:
